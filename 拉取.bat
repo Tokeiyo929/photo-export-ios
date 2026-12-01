@@ -40,28 +40,13 @@ echo   Photo Export - pull from phone
 echo   Dest folder: %DEST%
 echo ==========================================
 echo.
-echo   [1] USB cable (normal pull)
-echo   [2] Cable + originals comparison: FIRST on the phone share
-echo       2-3 photos -\> Save to Files -\> our app, then pick 2
-echo.
-set /p CHOICE=Choose 1 / 2 (default 1):
-if "%CHOICE%"=="2" goto compare
-
-:data
 "%PYEXE%" %PYARGS% pc\pull.py --dest "%DEST%" %*
 set "RC=%ERRORLEVEL%"
-goto done
 
-:compare
-"%PYEXE%" %PYARGS% pc\pull.py --dest "%DEST%" --compare-orphans %*
-set "RC=%ERRORLEVEL%"
-goto done
-
-:done
 echo.
 if not "%RC%"=="0" (
   echo [ERROR] pull failed with exit code %RC% - read the messages above.
 ) else (
-  echo Done. Files and report are in %DEST%
+  echo Done. Files are in %DEST%
 )
 pause

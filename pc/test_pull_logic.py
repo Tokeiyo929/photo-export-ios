@@ -90,6 +90,14 @@ class ManifestParsingTest(unittest.TestCase):
         self.assertEqual(rows[0].sha256, "")  # v4 无手机端哈希基线
         self.assertEqual(rows[1].relative_path, "photos/2026/2026-03-15/IMG_0001.mov")
 
+    def test_rows_from_index_legacy_rel_normalized(self):
+        """早期 App 构建的 index 相对路径不带 photos/ 前缀（相对暂存区 photos/），
+        解析时统一补齐——PC 端下载路径推导与 dest 布局都按 store 根（photos/2026/…）。"""
+        rows = pe_common.rows_from_index(b"32768\t2026/2026-03-15/IMG_0001.HEIC\n")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].relative_path, "photos/2026/2026-03-15/IMG_0001.HEIC")
+        self.assertEqual(rows[0].size, 32768)
+
 
 class VerifyFolderTest(unittest.TestCase):
     def setUp(self):

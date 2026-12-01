@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
-"""pull.py：数据线（usbmuxd/AFC/house_arrest）从 App 沙盒 Documents 拉取原片到电脑，
-并逐文件用 SHA-256 与 manifest.csv 比对，出 export-report.csv（固定名，每次覆盖）；--zip 顺带打仅存储包。
+"""pull.py（极简版）：手机「导入」文件夹 → 电脑。数据线 usbmuxd/house_arrest 整容器直拉，
+不依赖手机 App 配合（不用开 App，没有清单/账本/index.txt/传送带）。
+
+来源目录（整树镜像到 --dest，同大小文件自动跳过，可反复重跑续传）：
+  Documents/导入                     → dest 根（主通道：文件 App → 我的 iPhone/照片无损导出/导入）
+  Documents/Inbox                    → dest/Inbox/（分享扩展的系统落点）
+  Library/…/PhotoExport/photos       → dest/photos/（旧版 App 暂存区里还没拉走的照片，一次性救援）
 
 依赖：
   pip install pymobiledevice3
@@ -8,9 +13,8 @@ Windows 驱动：装 iTunes 或「Apple 设备」App（提供 usbmuxd/Apple Mobi
 
 用法：
   python pc/pull.py --list
-  python pc/pull.py --dest D:\\相册导出
-  python pc/pull.py --dest D:\\相册导出 --zip
-  python pc/pull.py --dest D:\\相册导出 --udid <serial> --fast-resume
+  python pc/pull.py --dest E:\\projects\\PhotoExport
+  python pc/pull.py --dest E:\\projects\\PhotoExport --wifi   # WiFi 直传（App 内置局域网服务）
 """
 from __future__ import annotations
 
@@ -25,6 +29,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 import pe_common  # noqa: E402
 
 DEFAULT_BUNDLE = "com.tokeiyo929.photoexport"
+
+# App 内部文件区前缀（v3+ 布局）：暂存区 photos/ 的救援来源
+APP_SUPPORT = "Library/Application Support/PhotoExport"
 
 # 上次解析成功的完整 bundle id 缓存（与脚本同目录）：枚举服务再抽风也能续命
 CACHE_NAME = ".resolved-app.txt"
@@ -62,12 +69,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fast-resume", action="store_true",
                         help="续跑时同大小文件不重算哈希（快，但少一道证明）")
     parser.add_argument("--compare-orphans", action="store_true",
-                        help="原图对照：把清单外文件（你在相册用系统「导出未修改的原片」"
-                             "分享进本 App 的）也拉到 _原图对照/ 并与清单哈希逐个比对")
-    parser.add_argument("--coredevice", action="store_true",
-                        help="强制走 CoreDevice FileService 通道（Xcode 同款，绕开 house_arrest；"
-                             "iOS 17+ Windows 免 root 用户态隧道）。house_arrest 读不到清单时"
-                             "也会自动切到本通道，一般无需手动指定")
+                        help="（已废弃，忽略。极简版拉全部来源）")
     return parser.parse_args()
 
 
@@ -333,216 +335,15 @@ def wifi_pull(args: argparse.Namespace) -> int:
     return 0 if summary.ok else 1
 
 
-async def coredevice_amain(args: argparse.Namespace) -> int:
-    """CoreDevice FileService 通道（iOS 17+，Xcode/开发者工具同款）：走 RSD 加密隧道 +
-    dtfileserviced，**完全绕开 house_arrest**——house_arrest 读到过期容器视图时这是生态正路
-    （调研实锤：pymobiledevice3 remote/core_device/file_service.py，Windows 免 root 用户态隧道）。
-    注意：appDataContainer 域=整个数据容器（路径相对容器根，等价 VendContainer 视图）；
-    文件整读进内存（分块 512KB 累加），照片/视频量级可接受。"""
-    from pymobiledevice3.lockdown import create_using_usbmux
-    from pymobiledevice3.remote.core_device.file_service import Domain, FileServiceService
-    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
-    from pymobiledevice3.services.installation_proxy import InstallationProxyService
-
-    dest = Path(args.dest)
-    dest.mkdir(parents=True, exist_ok=True)
-
-    # 解析重签后缀 bundle id（与 house_arrest 通道同一套逻辑：精确→前缀→缓存）
-    bundle = args.app
-    last_error: Exception | None = None
-    pe_common.log("枚举已装 App（解析重签后缀）…")
-    for attempt in range(5):
-        try:
-            enum_lockdown = await create_using_usbmux(serial=args.udid)
-            try:
-                installed = await InstallationProxyService(enum_lockdown).get_apps()
-            finally:
-                await enum_lockdown.close()
-            if bundle in installed:
-                break
-            candidates = sorted(b for b in installed
-                                if b == args.app or b.startswith(args.app + "."))
-            if len(candidates) == 1:
-                bundle = candidates[0]
-                pe_common.log(f"App 已重签名，实际 bundle id：{bundle}")
-            elif len(candidates) > 1:
-                pe_common.log("找到多个匹配的 App，请用 --app 指定其一：")
-                for b in candidates:
-                    pe_common.log(f"  {b}")
-                return 2
-            break
-        except Exception as error:
-            last_error = error
-            if attempt < 4:
-                await asyncio.sleep(2)
-    else:
-        cached = read_cache()
-        if cached:
-            bundle = cached
-            pe_common.log(f"枚举失败（{last_error}），用缓存 App id：{bundle}")
-        else:
-            pe_common.log(f"枚举失败（{last_error}），按原名尝试。")
-
-    tunnel = UserspaceRsdTunnel(serial=args.udid)
-    pe_common.log("建立 CoreDevice 用户态隧道（iOS 17+ 免 root，首次要几秒）…")
-    rsd = await tunnel.aopen()
-    try:
-        pe_common.log(f"隧道已建立（udid={rsd.udid}）。打开 App 数据容器（dtfileserviced）：{bundle}")
-        async with FileServiceService(rsd, Domain.APP_DATA_CONTAINER, bundle) as fs:
-            return await _coredevice_pull(args, fs, dest, bundle)
-    finally:
-        try:
-            await rsd.close()
-        except Exception:
-            pass
-        await tunnel.aclose()
-
-
-async def _coredevice_pull(args: argparse.Namespace, fs, dest: Path, bundle: str) -> int:
-    APP_SUPPORT = "Library/Application Support/PhotoExport"
-
-    async def pull_diag_logs(bases: list[str]) -> None:
-        cands: list[tuple[str, str]] = []
-        for b in bases:
-            for n in ("logs/export-log.txt", "logs/export-log.old.txt",
-                      "export-log.txt", "export-log.old.txt"):
-                p = "/".join(x for x in [b, n] if x)
-                btag = "" if b == APP_SUPPORT else "-docroot"
-                ltag = "" if n.startswith("logs/") else "-rootfile"
-                name = f"device-{Path(n).stem}{ltag}{btag}.txt"
-                if not any(c[1] == name for c in cands):
-                    cands.append((p, name))
-        for diag, name in cands:
-            try:
-                data = await fs.get_file_contents(diag)
-            except Exception:
-                continue
-            target = dest / name
-            target.write_bytes(data)
-            pe_common.log(f"已拉回诊断日志：{diag} → {target}（{pe_common.bytes_str(len(data))}）")
-
-    # 清单发现：容器根视角，App Support 优先（v3+/v4），Documents 根兜底（旧布局）
-    listing_bytes: bytes | None = None
-    listing_kind = ""
-    base = ""
-    for kind, name in [("index", pe_common.INDEX_NAME), ("manifest", pe_common.MANIFEST_NAME)]:
-        for cand_base in (APP_SUPPORT, "", "Documents"):
-            path = "/".join(x for x in [cand_base, name] if x)
-            try:
-                listing_bytes = await fs.get_file_contents(path)
-                listing_kind = kind
-                base = cand_base
-                pe_common.log(f"CoreDevice 命中 {kind}：{path}")
-                break
-            except Exception:
-                continue
-        if listing_bytes is not None:
-            break
-    if listing_bytes is None:
-        pe_common.log("CoreDevice 通道也读不到 index.txt / manifest.csv。")
-        pe_common.log("= 数据容器里真没有清单文件：App 还没打开过/没导入过（App 自己能看到就截图反馈）。")
-        await pull_diag_logs([APP_SUPPORT, "", "Documents"])
-        return 2
-
-    def rooted(rel: str) -> str:
-        return "/".join(x for x in [base, rel] if x)
-
-    await pull_diag_logs([base] if base else [""])
-    malformed = 0
-    pulled_note = ""
-    if listing_kind == "manifest":
-        rows, malformed = pe_common.parse_manifest_bytes(listing_bytes)
-        (dest / pe_common.MANIFEST_NAME).write_bytes(listing_bytes)
-        expected = pe_common.pullable_rows(rows)
-        if any(r.status == "PULLED" for r in pe_common.last_wins(rows)):
-            pulled_note = "（PULLED 的已拉取清理，跳过）"
-        pe_common.log(f"清单：待拉取 {len(expected)} 个文件{pulled_note}"
-                      + (f"，损坏行 {malformed}" if malformed else ""))
-    else:
-        rows = []
-        expected = pe_common.rows_from_index(listing_bytes)
-        (dest / "index.txt").write_bytes(listing_bytes)
-        pe_common.log(f"暂存区清单（index.txt，v4 传送带）：待拉取 {len(expected)} 个文件（哈希现算留档）")
-
-    # 逐文件拉取 + 校验（语义与 house_arrest 通道一致；设备端大小用 get_attributes 对账）
-    report: list[dict] = []
-    summary = pe_common.VerifySummary()
-    done = 0
-    for row in expected:
-        done += 1
-        rel = row.relative_path
-        target = pe_common.local_path(dest, rel)
-        prefix = f"[{done}/{len(expected)}]"
-        device_size = 0
-        try:
-            attrs = await fs.get_attributes(rooted(rel))
-            device_size = int(attrs.get("size", 0))
-        except Exception:
-            pass  # 属性拿不到不拦路：拉取时以实际内容为准
-        if target.exists() and target.stat().st_size == row.size and (not device_size or device_size == row.size):
-            dest_sha = pe_common.sha256_file(target)
-            if not row.sha256:
-                summary.skipped_verified += 1
-                summary.total_bytes += row.size
-                report.append(pe_common._report_row(rel, dest_sha, dest_sha, row.size,
-                                                    "SKIP-VERIFIED", "同大小（无手机端哈希基线）"))
-                pe_common.log(f"{prefix} SKIP  {rel}")
-                continue
-            if args.fast_resume:
-                summary.skipped_verified += 1
-                summary.total_bytes += row.size
-                report.append(pe_common._report_row(rel, row.sha256, "(fast-resume)", row.size,
-                                                    "SKIP-VERIFIED", "同大小，未重算哈希"))
-                pe_common.log(f"{prefix} SKIP  {rel}")
-                continue
-            if dest_sha == row.sha256:
-                summary.skipped_verified += 1
-                summary.total_bytes += row.size
-                report.append(pe_common._report_row(rel, row.sha256, dest_sha, row.size,
-                                                    "SKIP-VERIFIED", "已存在且哈希一致"))
-                pe_common.log(f"{prefix} SKIP  {rel}")
-                continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            data = await fs.get_file_contents(rooted(rel))
-        except Exception as error:
-            summary.failed += 1
-            report.append(pe_common._report_row(rel, row.sha256, "", 0, "ERROR", f"CoreDevice 拉取失败：{error}"))
-            pe_common.log(f"{prefix} ERROR {rel} —— {error}")
-            continue
-        target.write_bytes(data)
-        del data
-        actual_sha = pe_common.sha256_file(target)
-        actual_size = target.stat().st_size
-        if actual_size != row.size or (row.sha256 and actual_sha != row.sha256):
-            summary.failed += 1
-            report.append(pe_common._report_row(rel, row.sha256, actual_sha, actual_size, "FAIL",
-                                                "拉取后大小/哈希不一致"))
-            pe_common.log(f"{prefix} FAIL  {rel}")
-        else:
-            summary.passed += 1
-            summary.total_bytes += actual_size
-            report.append(pe_common._report_row(rel, row.sha256 or actual_sha, actual_sha, actual_size, "PASS", ""))
-            pe_common.log(f"{prefix} PASS  {rel}  ({pe_common.bytes_str(actual_size)})")
-
-    report_path = pe_common.default_report_path(dest)
-    pe_common.write_report(report, report_path)
-    pe_common.log(f"报告：{report_path}")
-    pe_common.log(f"结果：PASS {summary.passed} · 已验证跳过 {summary.skipped_verified} · "
-                  f"FAIL {summary.failed} · 总量 {pe_common.bytes_str(summary.total_bytes)}")
-    if args.compare_orphans:
-        pe_common.log("（--compare-orphans 在 CoreDevice 通道暂不可用——数据线 house_arrest 恢复后再对照）")
-    if args.zip:
-        if summary.failed:
-            pe_common.log("有 FAIL 项，跳过打包（先解决失败再 --zip）。")
-        else:
-            zip_path = dest.parent / f"照片导出-{pe_common.stamp()}.zip"
-            count, zipped = pe_common.make_store_zip(dest, zip_path)
-            pe_common.log(f"仅存储 ZIP：{zip_path}（{count} 个文件，{pe_common.bytes_str(zipped)}，字节未动）")
-    return 0 if summary.ok else 1
-
 
 async def amain(args: argparse.Namespace) -> int:
+    """极简拉取：house_arrest 整容器视图里「列目录 + 按名下载」，不需要 App 配合。
+
+    背景（2026-12 砍 v4 传送带）：旧流程要 App 写 index.txt 当枚举替代，路径推导
+    一处错（VendContainer 根当 Documents 根用）就全线 OBJECT_NOT_FOUND，排查链过长。
+    iOS 27 真机实测：整容器视图下 listdir 可用（Documents 能列出 ['logs','photos','导入']），
+    按名读是 v1-v3 时代就验证过的老路——所以直接逛目录拉文件，清单/账本全砍。
+    """
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.house_arrest import HouseArrestService
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
@@ -598,10 +399,9 @@ async def amain(args: argparse.Namespace) -> int:
     if installed is not None and bundle != args.app:
         write_cache(bundle)
 
-    pe_common.log(f"打开 App 沙盒（house_arrest）：{bundle}")
-    # create 工厂 = 构造 + await send_command(VendDocuments)，出错自动关闭
+    pe_common.log(f"打开 App 沙盒（house_arrest，整容器视图）：{bundle}")
     try:
-        house = await HouseArrestService.create(lockdown, bundle, documents_only=True)
+        house = await HouseArrestService.create(lockdown, bundle, documents_only=False)
     except Exception:
         if bundle != args.app:
             # 缓存的后缀可能已过期（换签名团队重装后缀会变）：清掉让下次重新枚举
@@ -609,320 +409,70 @@ async def amain(args: argparse.Namespace) -> int:
             pe_common.log(f"用 {bundle} 打不开沙盒，已清缓存（重跑本命令会重新枚举）。")
         raise
 
-    # iOS 27 实锤：对重签名 App，house_arrest 可能服务错误的容器视图（按名读全 OBJECT_NOT_FOUND，
-    # App 自己却读写正常）。house_arrest 协议客户端只有 VendDocuments/VendContainer 两个旋钮
-    # （读 pymobiledevice3 源码实锤，没有「指定容器」参数），成熟工具（ifuse --documents/iMazing）
-    # 也都只有这条路。
-    # v3 布局（2026-11-17）：App 内部文件住 Library/Application Support/PhotoExport（文件 App
-    # 不可见），旧布局住 Documents 根。VendDocuments 只够得着 Documents（旧布局）；
-    # VendContainer 整容器两种都行——所以先 VendDocuments，不行退 VendContainer 挨个试。
-    # v4 传送带：手机端没有账本，枚举靠 App 实测重建的 index.txt（size\t相对路径，按名读
-    # 不受「列目录 PERM_DENIED」限制）；旧版手机仍在的话退回 manifest.csv（哈希校验更全）。
-    APP_SUPPORT = "Library/Application Support/PhotoExport"
-    offset = ""        # AFC 根偏移：VendDocuments 根就是 Documents；VendContainer 根是容器
-    base = ""          # App 内部文件区前缀：旧布局 Documents 根（""），v3+ 布局 App Support
-    listing_bytes: bytes | None = None
-    listing_kind = ""  # "index"（v4）或 "manifest"（旧版）
-    last_error: Exception | None = None
-    attempts: list[tuple[str, str]] = []   # (AFC 路径, 短错误) 全记录，失败时逐条打印
+    # 三个来源目录，整树镜像到 dest：
+    #   Documents/导入 = 主通道（文件 App 存进来，文件 App 里看得见）
+    #   Documents/Inbox = 分享扩展的系统落点
+    #   App Support/photos = 旧版暂存区残留（v4 传送带时代搬进去的照片，一次性救援）
+    sources = [
+        ("Documents/导入", dest),
+        ("Documents/Inbox", dest / "Inbox"),
+        (APP_SUPPORT + "/photos", dest / "photos"),
+    ]
 
-    async def pull_diag_logs(bases: list[str]) -> None:
-        """诊断日志回捞：清单读不到时也要拿到（真机挂死不留报告，时间线在这里）。
-        bases 按优先级给文件区前缀。不同布局的同名文件**必须**落不同名——
-        否则 Documents 根的陈年残留会把 App Support 里的当前日志覆盖掉（实锤踩过）。"""
-        cands: list[tuple[str, str]] = []   # (AFC 路径, 落盘文件名)
-        for b in bases:
-            for n in ("logs/export-log.txt", "logs/export-log.old.txt",
-                      "export-log.txt", "export-log.old.txt"):
-                p = "/".join(x for x in [offset, b, n] if x)
-                btag = "" if b == APP_SUPPORT else "-docroot"   # Documents 根的旧版残留
-                ltag = "" if n.startswith("logs/") else "-rootfile"
-                name = f"device-{Path(n).stem}{ltag}{btag}.txt"
-                if not any(c[1] == name for c in cands):
-                    cands.append((p, name))
-        for diag, name in cands:
-            try:
-                data = await house.get_file_contents(diag)
-            except Exception:
-                continue
-            target = dest / name
-            target.write_bytes(data)
-            pe_common.log(f"已拉回诊断日志：{diag} → {target}（{pe_common.bytes_str(len(data))}）")
-
-    # 第一轮 VendDocuments：只够得着 Documents 根（旧布局）
-    for kind, name in [("index", pe_common.INDEX_NAME), ("manifest", pe_common.MANIFEST_NAME)]:
-        try:
-            listing_bytes = await house.get_file_contents(name)
-            listing_kind = kind
-            base = ""
-            break
-        except Exception as error:
-            last_error = error
-            attempts.append((name, short_afc_error(error)))
-    if listing_bytes is None:
-        pe_common.log(f"VendDocuments 视图读不到 index/manifest：{last_error}")
-        pe_common.log("退回 VendContainer（整容器）再试——iOS 27 两种 vend 命令的容器映射可能不同。")
-        try:
-            await house.close()
-        except Exception:
-            pass
-        house = await HouseArrestService.create(lockdown, bundle, documents_only=False)
-        offset = "Documents"
-        for kind, name in [("index", pe_common.INDEX_NAME), ("manifest", pe_common.MANIFEST_NAME)]:
-            for cand_base, label in [(APP_SUPPORT, "Application Support（v3+/v4 布局）"),
-                                     ("", "Documents 根（旧布局）")]:
-                parts = [p for p in [offset, cand_base, name] if p]
-                try:
-                    listing_bytes = await house.get_file_contents("/".join(parts))
-                    listing_kind = kind
-                    base = cand_base
-                    pe_common.log(f"VendContainer 命中 {kind}：{label}——数据线走整容器模式。")
-                    break
-                except Exception as error2:
-                    last_error = error2
-                    attempts.append(("/".join(parts), short_afc_error(error2)))
-            if listing_bytes is not None:
-                break
-    if listing_bytes is None:
-        pe_common.log("两种 vend 都读不到 index.txt / manifest.csv。各路径实际结果：")
-        for path_label, err in attempts:
-            pe_common.log(f"  {path_label} → {err}")
-        if all("OBJECT_NOT_FOUND" in e for _, e in attempts):
-            pe_common.log("= 手机沙盒里既没有 index.txt 也没有 manifest.csv。两种可能：")
-            pe_common.log("① 装了新 ipa（重签=新容器，旧数据不跟过来）且还没打开过 App → 先打开 App、导入照片，再拉")
-            pe_common.log("② App 打开过、首页也显示「已入暂存」→ 截图首页（顶部构建号+占用卡）反馈")
-        else:
-            pe_common.log("出现了非 OBJECT_NOT_FOUND 的错误 = AFC 容器视图/权限问题（iOS 27 已知怪癖），截图反馈")
-        # 容器指纹：有的设备/通道允许列目录，能列出来就直接看里面有什么
-        for dir_path in ["/".join(x for x in [offset, APP_SUPPORT] if x),
-                         "/".join(x for x in [offset] if x)]:
-            try:
-                names = await house.listdir(dir_path)
-                shown = sorted(names)[:20]
-                more = f"（共 {len(names)} 个，只显示前 20）" if len(names) > 20 else ""
-                pe_common.log(f"listdir {dir_path or '/'} → {shown}{more}")
-            except Exception as error:
-                pe_common.log(f"listdir {dir_path or '/'} → {short_afc_error(error)}")
-        await pull_diag_logs([APP_SUPPORT, ""])  # 清单读不到也要回捞日志
-        # house_arrest 读不到清单（疑似 iOS 27 过期容器视图）→ 自动换 CoreDevice 通道再试。
-        # 调研实锤：Xcode 同款 dtfileserviced，独立重新解析 bundle id，完全绕开 house_arrest。
-        pe_common.log("===== 自动切换 CoreDevice FileService 通道（Xcode 同款，绕开 house_arrest）=====")
-        try:
-            await lockdown.close()
-        except Exception:
-            pass
-        try:
-            return await coredevice_amain(args)
-        except ImportError as error:
-            pe_common.log(f"CoreDevice 通道不可用（pymobiledevice3 太旧，先 pip install -U pymobiledevice3）：{error}")
-            return 2
-        except Exception as error:
-            text = str(error)
-            pe_common.log(f"CoreDevice 通道也失败：{text}")
-            if "does not offer" in text and "fileservice" in text:
-                pe_common.log("= 设备没开放文件服务：**手机 设置→隐私与安全性→开发者模式 打开（要重启）** 再拉。")
-                pe_common.log("  （Sideloadly 装用不需要开发者模式，但 CoreDevice 文件服务需要——Xcode 同款门禁）")
-            else:
-                pe_common.log("排查：①手机重启后再试（iloader#294 实锤能重置设备侧 vend 缓存）"
-                              "②确认手机已解锁且信任了电脑 ③iOS 17.0-17.3 需管理员 tunneld（iOS 27 不需要）")
-            return 2
-
-    def rooted(rel: str) -> str:
-        """App 内部文件区相对路径 → AFC 会话里的实际路径。"""
-        parts = [p for p in [offset, base, rel] if p]
-        return "/".join(parts)
-
-    # 诊断日志顺带拉回（不参与校验）：真机闪退常常不留报告，时间线在这里。
-    # 优先已发现布局的 logs/，再扫旧版根目录（pull_diag_logs 内部去重）。
-    await pull_diag_logs([base, ""] if base else [""])
-    malformed = 0
-    pulled_note = ""
-    if listing_kind == "manifest":
-        rows, malformed = pe_common.parse_manifest_bytes(listing_bytes)
-        # 清单落盘到 --dest：无损证明链的根（verify.py 复验、查某张照片的哈希都靠它）
-        (dest / pe_common.MANIFEST_NAME).write_bytes(listing_bytes)
-        expected = pe_common.pullable_rows(rows)
-        if any(r.status == "PULLED" for r in pe_common.last_wins(rows)):
-            pulled_note = "（PULLED 的已拉取清理，跳过）"
-        pe_common.log(f"清单：待拉取 {len(expected)} 个文件{pulled_note}"
-                      + (f"，损坏行 {malformed}" if malformed else ""))
-    else:
-        rows = []  # index 模式无手机端哈希行；对照基线改用拉取时现算的哈希
-        expected = pe_common.rows_from_index(listing_bytes)
-        (dest / "index.txt").write_bytes(listing_bytes)
-        pe_common.log(f"暂存区清单（index.txt，v4 传送带）：待拉取 {len(expected)} 个文件（哈希拉取时在电脑端现算）")
-
-    # 2) 枚举设备端文件（顺带发现清单之外的孤儿文件）
-    # iOS 27 真机实测：AFC 对第三方沙盒「按名读可以，列目录 PERM_DENIED」，
-    # 列不了就跳过孤儿检测，别让整个拉取炸掉。
-    # v3 布局要逛两棵树：App 内部区（键剥掉 offset+base，对齐清单相对路径）
-    # 和 Documents（键剥 offset，用户存的对照照片/未登记文件以「导入/…」出现）。
-    device_files: dict[str, int] = {}
-
-    async def walk_dir(prefix: str, strips: list) -> None:
-        for name in await house.listdir(prefix or "/"):
+    async def pull_tree(afc_dir: str, local_dir: Path) -> tuple[int, int, int]:
+        """递归下载一棵 AFC 目录树。返回 (新拉文件数, 同大小跳过数, 新拉字节)。"""
+        n_new = n_skip = n_bytes = 0
+        for name in await house.listdir(afc_dir):
             if name.startswith("."):
                 continue
-            path = f"{prefix}/{name}".replace("//", "/")
-            if await house.isdir(path):
-                await walk_dir(path, strips)
+            afc_path = f"{afc_dir}/{name}"
+            local_path = local_dir / name
+            if await house.isdir(afc_path):
+                sub_new, sub_skip, sub_bytes = await pull_tree(afc_path, local_path)
+                n_new += sub_new
+                n_skip += sub_skip
+                n_bytes += sub_bytes
             else:
-                stat = await house.stat(path)
-                key = path.lstrip("/")
-                for pref in strips:
-                    if pref and key.startswith(pref + "/"):
-                        key = key[len(pref) + 1:]
-                device_files[key] = stat.get("st_size", 0)
+                if local_path.exists():
+                    try:
+                        size = (await house.stat(afc_path)).get("st_size", 0)
+                        if size and local_path.stat().st_size == size:
+                            n_skip += 1
+                            continue
+                    except Exception:
+                        pass  # 拿不到大小就整文件重拉：宁可重复，不可遗漏
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                await house.pull(afc_path, str(local_dir))  # 流式落盘，不整文件吃内存
+                size = local_path.stat().st_size
+                n_new += 1
+                n_bytes += size
+                pe_common.log(f"  ↓ {afc_path}（{pe_common.bytes_str(size)}）")
+        return n_new, n_skip, n_bytes
 
-    walk_roots: list[tuple[str, list]] = [(rooted(""), [offset, base] if base else ([offset] if offset else []))]
-    docs_root = "Documents" if offset == "Documents" else ""
-    if docs_root and docs_root != rooted(""):
-        # 旧布局时 rooted("") 就是 Documents，不重复逛；v3 布局下 Documents 另逛一遍
-        walk_roots.append((docs_root, [offset] if offset else []))
-    try:
-        for root_path, strips in walk_roots:
-            await walk_dir(root_path, strips)
-    except Exception as error:
-        pe_common.log(f"设备端文件枚举失败（跳过孤儿检测）：{error}")
-    known = {r.relative_path for r in expected}
-    # 孤儿=清单外文件。诊断日志与 index/manifest 本身是内部文件，不算孤儿
-    # （键已剥掉 offset/base 前缀，与上面 diag 落 dest 的 device-* 文件一一对应）。
-    diag_rels = {"logs/export-log.txt", "logs/export-log.old.txt",
-                 "export-log.txt", "export-log.old.txt"}
-    internal_names = diag_rels | {pe_common.MANIFEST_NAME, pe_common.INDEX_NAME}
-    orphans = [p for p in device_files if p not in known and p not in internal_names]
-    if orphans and not args.compare_orphans:
-        pe_common.log(f"警告：设备上有 {len(orphans)} 个清单外文件（可能是上次失败残留），已跳过不拉。")
-
-    # 3) 逐文件拉取 + 校验
-    report: list[dict] = []
-    summary = pe_common.VerifySummary()
-    done = 0
-    for row in expected:
-        done += 1
-        rel = row.relative_path
-        target = pe_common.local_path(dest, rel)
-        prefix = f"[{done}/{len(expected)}]"
-        # 续跑：本地已有且大小一致（--fast-resume 直接认；默认再验哈希）
-        if target.exists() and target.stat().st_size == row.size:
-            dest_sha = pe_common.sha256_file(target)
-            if not row.sha256:
-                # index 模式没有手机端哈希基线：同大小即认，PC 端哈希照样入报告留档
-                summary.skipped_verified += 1
-                summary.total_bytes += row.size
-                report.append(pe_common._report_row(rel, dest_sha, dest_sha, row.size,
-                                                    "SKIP-VERIFIED", "同大小（无手机端哈希基线）"))
-                pe_common.log(f"{prefix} SKIP  {rel}")
-                continue
-            if args.fast_resume:
-                summary.skipped_verified += 1
-                summary.total_bytes += row.size
-                report.append(pe_common._report_row(rel, row.sha256, "(fast-resume)", row.size,
-                                                    "SKIP-VERIFIED", "同大小，未重算哈希"))
-                pe_common.log(f"{prefix} SKIP  {rel}")
-                continue
-            if dest_sha == row.sha256:
-                summary.skipped_verified += 1
-                summary.total_bytes += row.size
-                report.append(pe_common._report_row(rel, row.sha256, dest_sha, row.size,
-                                                    "SKIP-VERIFIED", "已存在且哈希一致"))
-                pe_common.log(f"{prefix} SKIP  {rel}")
-                continue
-        # 拉取（App 端按日期归档的相对路径；pull 保留 basename，落位不变）
-        target.parent.mkdir(parents=True, exist_ok=True)
+    total_new = total_skip = total_bytes = 0
+    for afc_root, local_root in sources:
         try:
-            await house.pull(rooted(rel), str(target.parent))
+            n_new, n_skip, n_bytes = await pull_tree(afc_root, local_root)
         except Exception as error:
-            summary.failed += 1
-            report.append(pe_common._report_row(rel, row.sha256, "", 0, "ERROR", f"拉取失败：{error}"))
-            pe_common.log(f"{prefix} ERROR {rel} —— {error}")
+            if "OBJECT_NOT_FOUND" in short_afc_error(error):
+                pe_common.log(f"{afc_root}：不存在（没有这类文件，跳过）")
+                continue
+            pe_common.log(f"{afc_root}：读取失败 → {short_afc_error(error)}")
+            pe_common.log("  （把本行错误整段反馈；先确认手机解锁+信任电脑，文件 App 里能看到导入文件夹）")
             continue
-        actual_sha = pe_common.sha256_file(target)
-        actual_size = target.stat().st_size
-        if actual_size != row.size or (row.sha256 and actual_sha != row.sha256):
-            summary.failed += 1
-            report.append(pe_common._report_row(rel, row.sha256, actual_sha, actual_size, "FAIL",
-                                                "拉取后大小/哈希不一致"))
-            pe_common.log(f"{prefix} FAIL  {rel}")
-        else:
-            summary.passed += 1
-            summary.total_bytes += actual_size
-            # index 模式没有手机端基线：以电脑端现算哈希为准记录在案（后续重拉可比对）
-            report.append(pe_common._report_row(rel, row.sha256 or actual_sha, actual_sha, actual_size, "PASS", ""))
-            pe_common.log(f"{prefix} PASS  {rel}  ({pe_common.bytes_str(actual_size)})")
+        if n_new or n_skip:
+            pe_common.log(f"{afc_root} → {local_root}：新拉 {n_new} 个 · 同大小跳过 {n_skip} 个")
+        total_new += n_new
+        total_skip += n_skip
+        total_bytes += n_bytes
 
-    # 3.5) 原图对照（独立裁判）：用户在相册 App 用系统自带「导出未修改的原片」分享到
-    # 本 App（文件会落进沙盒 Documents），这些文件对清单而言是「清单外文件」。
-    # 拉回来按文件名对清单哈希逐个比对——系统 UI 导出 vs 我们的 PHAssetResource 直出，
-    # 字节一致 = 真原图实锤（相册那个菜单背后就是同一个原始资源 API，但空口无凭，对出证据来）。
-    if args.compare_orphans and orphans:
-        compare_dir = dest / "_原图对照"
-        compare_dir.mkdir(exist_ok=True)
-        pe_common.log(f"原图对照：拉取 {len(orphans)} 个清单外文件（系统导出的原片）…")
-        existing = [(p.name, p.stat().st_size) for p in compare_dir.rglob("*") if p.is_file()]
-        for rel in orphans:
-            base = Path(rel).name
-            # 之前对照拉过同名同大小的就跳过（对照目录不越积越多）
-            if (base, device_files.get(rel, 0)) in existing:
-                pe_common.log(f"[对照] {base} 已在对照目录里，跳过拉取")
-                continue
-            sub = compare_dir
-            # 同名落位冲突就进序号子目录，别覆盖
-            n = 1
-            while (sub / base).exists():
-                n += 1
-                sub = compare_dir / str(n)
-            sub.mkdir(parents=True, exist_ok=True)
-            try:
-                await house.pull(rooted(rel), str(sub))
-            except Exception as error:
-                pe_common.log(f"[对照] {base} 拉取失败：{error}")
-        # 对照：basename 匹配基线行 → 哈希比对（manifest 含 PULLED/FAIL 行——对照不限状态）
-        by_base = index_by_basename(compare_baseline_rows(listing_kind, rows, report))
-        verified = mismatched = unmatched = 0
-        for path in sorted(compare_dir.rglob("*")):
-            if not path.is_file():
-                continue
-            matches = by_base.get(path.name, [])
-            if not matches:
-                unmatched += 1
-                pe_common.log(f"[对照] {path.name} —— 清单里没有同名文件，跳过")
-                continue
-            actual = pe_common.sha256_file(path)
-            hit = next((r for r in matches if r.sha256 == actual), None)
-            if hit:
-                verified += 1
-                pe_common.log(f"[对照] {path.name} ↔ {hit.relative_path}  PASS（字节一致，真原图实锤）")
-            else:
-                mismatched += 1
-                pe_common.log(f"[对照] {path.name} ↔ {matches[0].relative_path}  FAIL（哈希不一致！系统导出≠我们的导出，必须查）")
-        pe_common.log(f"对照结果：一致 {verified} · 不一致 {mismatched} · 无同名清单行 {unmatched}")
-        if mismatched:
-            pe_common.log("存在不一致！把上面的 [对照] FAIL 行整段反馈回来排查。")
-
-    # 4) 报告与总结
-    report_path = pe_common.default_report_path(dest)
-    pe_common.write_report(report, report_path)
-    pe_common.log(f"报告：{report_path}")
-    pe_common.log(f"结果：PASS {summary.passed} · 已验证跳过 {summary.skipped_verified} · "
-                  f"FAIL {summary.failed} · 总量 {pe_common.bytes_str(summary.total_bytes)}")
-    if orphans:
-        if args.compare_orphans:
-            pe_common.log(f"清单外文件 {len(orphans)} 个已拉到 {dest / '_原图对照'}（对照结果见上）。")
-        else:
-            pe_common.log(f"清单外文件 {len(orphans)} 个未拉取。")
-
-    # 5) 护甲 ZIP
-    if args.zip:
-        if summary.failed:
-            pe_common.log("有 FAIL 项，跳过打包（先解决失败再 --zip）。")
-        else:
-            zip_path = dest.parent / f"照片导出-{pe_common.stamp()}.zip"
-            count, zipped = pe_common.make_store_zip(dest, zip_path)
-            pe_common.log(f"仅存储 ZIP：{zip_path}（{count} 个文件，{pe_common.bytes_str(zipped)}，字节未动）")
-
-    await lockdown.close()
-    return 0 if summary.ok else 1
+    if total_new == 0 and total_skip == 0:
+        pe_common.log("手机上没有要拉的新文件（导入/Inbox/暂存区都为空）。")
+        pe_common.log("操作：相册选片 → 分享 → 存储到文件 → 我的 iPhone/照片无损导出/导入，然后重跑本命令。")
+        return 0
+    pe_common.log(f"完成：新拉 {total_new} 个 · 已拉过跳过 {total_skip} 个 · "
+                  f"共 {pe_common.bytes_str(total_bytes)} → {dest}")
+    return 0
 
 
 def main() -> int:
@@ -935,23 +485,14 @@ def main() -> int:
         return 2
     if args.wifi is not None:  # 空串也算 WiFi 模式（拉取.bat 回车=自动发现）
         return wifi_pull(args)
-    if args.coredevice:  # 强制 CoreDevice 通道（跳过 house_arrest）
-        try:
-            return asyncio.run(coredevice_amain(args))
-        except KeyboardInterrupt:
-            pe_common.log("\n已中断。重跑同一命令会续跑（已验证的文件自动跳过）。")
-            return 130
-        except Exception as error:
-            pe_common.log(f"CoreDevice 通道失败：{error}")
-            return 2
     try:
         return asyncio.run(amain(args))
     except KeyboardInterrupt:
-        pe_common.log("\n已中断。重跑同一命令会续跑（已验证的文件自动跳过）。")
+        pe_common.log("\n已中断。重跑同一命令会续跑（同大小文件自动跳过）。")
         return 130
     except Exception as error:
         pe_common.log(f"失败：{error}")
-        pe_common.log("排查：①数据线已连且信任了电脑 ②装了 iTunes/Apple 设备驱动 ③手机上已跑过导出 ④试 --list 看设备")
+        pe_common.log("排查：①数据线已连且信任了电脑 ②装了 iTunes/Apple 设备驱动 ③试 --list 看设备")
         return 2
 
 

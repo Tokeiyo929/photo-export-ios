@@ -108,9 +108,19 @@ def pullable_rows(rows: Iterable[ManifestRow]) -> List[ManifestRow]:
     return [r for r in last_wins(rows) if r.status == "OK"]
 
 
+def normalize_index_rel(rel: str) -> str:
+    """index 相对路径统一带 photos/ 前缀（相对 store 根）。
+    兼容两代 App 构建：早期构建相对暂存区 photos/ 写「2026/…」，而 PC 端下载
+    路径推导（base=App Support）和 dest 目录布局（photos/2026/…）都按 store 根。
+    已带前缀的原样返回。"""
+    rel = rel.strip()
+    return rel if rel.startswith("photos/") else "photos/" + rel
+
+
 def rows_from_index(raw: bytes) -> List[ManifestRow]:
     """v4 传送带的暂存区清单：index.txt 一行 `size<TAB>relative_path`。
-    无哈希无状态——哈希在拉取时由 PC 端现算并落报告。坏行跳过。"""
+    无哈希无状态——哈希在拉取时由 PC 端现算并落报告。坏行跳过。
+    相对路径过 normalize_index_rel 归一化（兼容不带 photos/ 前缀的旧构建）。"""
     rows: List[ManifestRow] = []
     for line in raw.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
@@ -119,7 +129,7 @@ def rows_from_index(raw: bytes) -> List[ManifestRow]:
         size_text, rel = line.split("\t", 1)
         if not size_text.isdigit() or not rel.strip():
             continue
-        rows.append(ManifestRow(relative_path=rel.strip(), size=int(size_text)))
+        rows.append(ManifestRow(relative_path=normalize_index_rel(rel), size=int(size_text)))
     return rows
 
 

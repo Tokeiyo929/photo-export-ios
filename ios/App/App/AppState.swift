@@ -254,7 +254,8 @@ final class AppState: ObservableObject {
                         scan.bytes += Int64(vals.fileSize ?? 0)
                         if path.hasPrefix(stagingPrefix) {
                             let rel = String(path.dropFirst(stagingPrefix.count))
-                            indexLines.append("\(vals.fileSize ?? 0)\t\(rel)")
+                            // 相对路径按 store 根写（带 photos/ 前缀），与 PC 端路径推导对齐
+                            indexLines.append("\(vals.fileSize ?? 0)\tphotos/\(rel)")
                         }
                     }
                 }
