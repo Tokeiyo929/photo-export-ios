@@ -464,7 +464,9 @@ async def amain(args: argparse.Namespace) -> int:
                     except Exception:
                         pass  # 拿不到大小就整文件重拉：宁可重复，不可遗漏
                 local_path.parent.mkdir(parents=True, exist_ok=True)
-                await house.pull(afc_path, str(local_dir))  # 流式落盘，不整文件吃内存
+                # 传完整文件路径而非目录：pull 收到目录时会用 AFC 原名拼本地名，
+                # 把上面的 safe_name 改名整个绕过去（冒号文件名当场炸 Windows）。
+                await house.pull(afc_path, str(local_path))  # 流式落盘，不整文件吃内存
                 size = local_path.stat().st_size
                 n_new += 1
                 n_bytes += size
@@ -517,7 +519,7 @@ async def amain(args: argparse.Namespace) -> int:
         total_bytes += n_bytes
 
     if failed_sources:
-        pe_common.log(f"未完成：{'、'.join(failed_sources)} 通道中断（重试后仍失败）。")
+        pe_common.log(f"未完成：{'、'.join(failed_sources)}（重试后仍失败，原因见上方逐项报错）。")
         pe_common.log("保持手机解锁亮屏（自动锁屏会掐断连接），直接重跑即可续传；"
                       "半截文件会自动重传覆盖，不会误当成拉完。")
         return 2
