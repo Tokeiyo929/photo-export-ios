@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 import sys
 import time
 import urllib.parse
@@ -220,12 +221,30 @@ def compare_baseline_rows(listing_kind: str, rows, report: list) -> list:
 
 
 def short_afc_error(error: Exception) -> str:
-    """AFC 错误缩写：抽出「(AFC status XXX)」段，便于逐路径罗列比对。"""
+    """AFC 错误缩写：抽出「(AFC status XXX)」段；其余错误保留完整文本——
+    本地 OSError 的 WinError 码在前、出事路径在后，砍哪头都丢关键信息。"""
     text = str(error)
     marker = "(AFC status "
     if marker in text:
         return text[text.index(marker) + 1:].rstrip(")")
-    return text[-80:]
+    return text if len(text) <= 300 else text[:300] + "…"
+
+
+# Windows 文件名禁用字符（iOS 容器里合法，落盘必炸：App 时间戳名 21:27:58 里的冒号）
+WIN_ILLEGAL = re.compile(r'[\\/:*?"<>|]')
+
+
+def safe_name(name: str) -> str:
+    """手机文件名 → 本地合法名：禁用字符换 _、去结尾的点/空格。手机端原名不动。"""
+    cleaned = WIN_ILLEGAL.sub("_", name).rstrip(" .")
+    return cleaned or "_"
+
+
+def is_transient_error(error: Exception) -> bool:
+    """通道类错误才值得重开连接重试；本地文件系统错误（WinError/权限）重试无效。"""
+    text = str(error).lower()
+    return any(k in text for k in ("terminated", "connection", "closed", "reset",
+                                   "timed out", "timeout", "eof", "afc status"))
 
 
 def wifi_pull(args: argparse.Namespace) -> int:
@@ -426,7 +445,10 @@ async def amain(args: argparse.Namespace) -> int:
             if name.startswith("."):
                 continue
             afc_path = f"{afc_dir}/{name}"
-            local_path = local_dir / name
+            safe = safe_name(name)
+            local_path = local_dir / safe
+            if safe != name:
+                pe_common.log(f"  改名避开 Windows 禁用字符：{name} → {safe}")
             if await house.isdir(afc_path):
                 sub_new, sub_skip, sub_bytes = await pull_tree(afc_path, local_path)
                 n_new += sub_new
@@ -459,7 +481,8 @@ async def amain(args: argparse.Namespace) -> int:
                     break
                 except Exception as error:
                     err = short_afc_error(error)
-                    if "OBJECT_NOT_FOUND" in err or attempt == 2:
+                    if ("OBJECT_NOT_FOUND" in err or not is_transient_error(error)
+                            or attempt == 2):
                         raise
                     # 通道瞬断（锁屏/USB 抖动/iOS 掐连接，Connection was terminated
                     # abruptly 一类）：重开独立 lockdown+house_arrest 会话再试。
@@ -478,9 +501,13 @@ async def amain(args: argparse.Namespace) -> int:
             if "OBJECT_NOT_FOUND" in err:
                 pe_common.log(f"{afc_root}：不存在（没有这类文件，跳过）")
                 continue
-            pe_common.log(f"{afc_root}：读取失败 → {err}（重开通道重试 2 次仍失败）")
-            pe_common.log("  若每次都在进度 0%/0.0 字节即断：手机在锁屏（元数据能读，受保护文件读不了）"
-                          "——解锁手机并保持亮屏，重跑即可。")
+            if is_transient_error(error):
+                pe_common.log(f"{afc_root}：读取失败 → {err}（重开通道重试 2 次仍失败）")
+                pe_common.log("  若每次都在进度 0%/0.0 字节即断：手机在锁屏（元数据能读，受保护文件读不了）"
+                              "——解锁手机并保持亮屏，重跑即可。")
+            else:
+                pe_common.log(f"{afc_root}：拉取失败 → {err}")
+                pe_common.log("  （非通道问题，重试无效；文件名/权限类本地错误把本行整段反馈）")
             failed_sources.append(afc_root)
             continue
         if n_new or n_skip:

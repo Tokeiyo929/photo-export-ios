@@ -423,5 +423,43 @@ class CompareOriginalsTest(unittest.TestCase):
         self.assertEqual(pull.compare_baseline_rows("manifest", manifest_rows, report), manifest_rows)
 
 
+class PullFilenameAndErrorTests(unittest.TestCase):
+    """极简拉取的文件名净化与错误分类（2026-12-03 暂存区冒号文件名实锤后补）"""
+
+    def test_safe_name_replaces_windows_illegal(self):
+        import pull
+        # App 时间戳名里的冒号（本次事故的主角）
+        self.assertEqual(pull.safe_name("image-2024-06-15-21:27:58-546.JPG"),
+                         "image-2024-06-15-21_27_58-546.JPG")
+        # 其余禁用字符 \ / * ? " < > | 全部换 _
+        self.assertEqual(pull.safe_name('a*b?c"d<e>f|g:h\\i/j.JPG'),
+                         "a_b_c_d_e_f_g_h_i_j.JPG")
+        # 结尾点/空格在 Windows 非法
+        self.assertEqual(pull.safe_name("name. ."), "name")
+        # 正常名（含中文）原样保留
+        self.assertEqual(pull.safe_name("普通名字-IMG_1.JPG"), "普通名字-IMG_1.JPG")
+        # 退化兜底：只剩禁用字符时不落空
+        self.assertEqual(pull.safe_name("*"), "_")
+
+    def test_short_afc_error_keeps_local_error_head_and_tail(self):
+        import pull
+        error = OSError(123, "The filename, directory name, or volume label syntax is incorrect")
+        error.filename = r"E:\projects\PhotoExport\photos\image-2024-06-15-21:27:58-546.JPG"
+        text = pull.short_afc_error(error)
+        self.assertIn("123", text)          # WinError 码（头）
+        self.assertIn(".JPG", text)         # 出事路径（尾）
+        # AFC 错误仍抽出 status 段（真实报错以 ). 结尾，pull 里用 in 匹配）
+        afc = RuntimeError("Opcode: GET_FILE_INFO failed with status: 8 (AFC status OBJECT_NOT_FOUND).")
+        self.assertEqual(pull.short_afc_error(afc), "AFC status OBJECT_NOT_FOUND).")
+
+    def test_is_transient_error_classification(self):
+        import pull
+        self.assertTrue(pull.is_transient_error(RuntimeError("Connection was terminated abruptly.")))
+        self.assertTrue(pull.is_transient_error(RuntimeError("AFC status INTERNAL_ERROR")))
+        # 本地文件系统错误（WinError 123 冒号文件名 / 权限）不算通道瞬断
+        self.assertFalse(pull.is_transient_error(OSError(123, "syntax is incorrect")))
+        self.assertFalse(pull.is_transient_error(OSError(13, "Permission denied")))
+
+
 if __name__ == "__main__":
     unittest.main()
