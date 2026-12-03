@@ -479,6 +479,8 @@ async def amain(args: argparse.Namespace) -> int:
                 pe_common.log(f"{afc_root}：不存在（没有这类文件，跳过）")
                 continue
             pe_common.log(f"{afc_root}：读取失败 → {err}（重开通道重试 2 次仍失败）")
+            pe_common.log("  若每次都在进度 0%/0.0 字节即断：手机在锁屏（元数据能读，受保护文件读不了）"
+                          "——解锁手机并保持亮屏，重跑即可。")
             failed_sources.append(afc_root)
             continue
         if n_new or n_skip:
