@@ -450,15 +450,36 @@ async def amain(args: argparse.Namespace) -> int:
         return n_new, n_skip, n_bytes
 
     total_new = total_skip = total_bytes = 0
+    failed_sources: list[str] = []
     for afc_root, local_root in sources:
         try:
-            n_new, n_skip, n_bytes = await pull_tree(afc_root, local_root)
+            for attempt in range(3):
+                try:
+                    n_new, n_skip, n_bytes = await pull_tree(afc_root, local_root)
+                    break
+                except Exception as error:
+                    err = short_afc_error(error)
+                    if "OBJECT_NOT_FOUND" in err or attempt == 2:
+                        raise
+                    # 通道瞬断（锁屏/USB 抖动/iOS 掐连接，Connection was terminated
+                    # abruptly 一类）：重开独立 lockdown+house_arrest 会话再试。
+                    # 已传完的文件下一轮按同大小跳过，天然续传。
+                    pe_common.log(f"{afc_root}：连接中断（{err}），重开通道重试（第 {attempt + 1} 次）…")
+                    await asyncio.sleep(2)
+                    for closer in (house, lockdown):
+                        try:
+                            await closer.close()
+                        except Exception:
+                            pass
+                    lockdown = await create_using_usbmux(serial=args.udid)
+                    house = await HouseArrestService.create(lockdown, bundle, documents_only=False)
         except Exception as error:
-            if "OBJECT_NOT_FOUND" in short_afc_error(error):
+            err = short_afc_error(error)
+            if "OBJECT_NOT_FOUND" in err:
                 pe_common.log(f"{afc_root}：不存在（没有这类文件，跳过）")
                 continue
-            pe_common.log(f"{afc_root}：读取失败 → {short_afc_error(error)}")
-            pe_common.log("  （把本行错误整段反馈；先确认手机解锁+信任电脑，文件 App 里能看到导入文件夹）")
+            pe_common.log(f"{afc_root}：读取失败 → {err}（重开通道重试 2 次仍失败）")
+            failed_sources.append(afc_root)
             continue
         if n_new or n_skip:
             pe_common.log(f"{afc_root} → {local_root}：新拉 {n_new} 个 · 同大小跳过 {n_skip} 个")
@@ -466,8 +487,13 @@ async def amain(args: argparse.Namespace) -> int:
         total_skip += n_skip
         total_bytes += n_bytes
 
+    if failed_sources:
+        pe_common.log(f"未完成：{'、'.join(failed_sources)} 通道中断（重试后仍失败）。")
+        pe_common.log("保持手机解锁亮屏（自动锁屏会掐断连接），直接重跑即可续传；"
+                      "半截文件会自动重传覆盖，不会误当成拉完。")
+        return 2
     if total_new == 0 and total_skip == 0:
-        pe_common.log("手机上没有要拉的新文件（导入/Inbox/暂存区都为空）。")
+        pe_common.log("手机上没有要拉的新文件（导入/Inbox/暂存区都没有可拉的新东西）。")
         pe_common.log("操作：相册选片 → 分享 → 存储到文件 → 我的 iPhone/照片无损导出/导入，然后重跑本命令。")
         return 0
     pe_common.log(f"完成：新拉 {total_new} 个 · 已拉过跳过 {total_skip} 个 · "
