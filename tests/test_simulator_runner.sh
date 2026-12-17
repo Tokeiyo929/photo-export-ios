@@ -4,11 +4,12 @@
 set -uo pipefail
 export PE_POLL_SECONDS=12  # timeout 场景依赖 runner 的轮询上限，缩短到 12s 保持门禁快速
 
+runner="$(cd "$(dirname "$0")" && pwd)/run_simulator_tests.sh"
 fail_count=0
 run_case() {
   local scenario=$1 expected=$2
   local testdir
-  testdir=$(mktemp -d)
+  testdir=$(mktemp -d) || return 1
   export FIXTURE_CONTAINER="$testdir/container"
   export FIXTURE_CASE="$scenario"
   mkdir -p "$FIXTURE_CONTAINER/tmp/smoke" "$FIXTURE_CONTAINER/tmp/autotest" "$testdir/bin"
@@ -62,7 +63,7 @@ exit 64
 MOCK
   chmod +x "$testdir/bin/xcrun"
   local output status
-  output=$(PATH="$testdir/bin:$PATH" bash tests/run_simulator_tests.sh UDID-FIXTURE smoke 2>&1)
+  output=$(cd "$testdir" && PATH="$testdir/bin:$PATH" "$BASH" "$runner" UDID-FIXTURE smoke 2>&1)
   status=$?
   if [ "$expected" = ok ] && [ "$status" -ne 0 ]; then
     echo "FAIL [$scenario] 应通过却失败（exit=$status）"; echo "$output" | tail -5

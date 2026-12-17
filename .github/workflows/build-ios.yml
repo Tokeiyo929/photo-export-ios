@@ -18,10 +18,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: PC-side unit tests (manifest/verify/zip)
+      - name: PC-side unit tests
         timeout-minutes: 5
         run: |
-          python3 -m unittest discover -s pc -p 'test_*.py' -v
+          python3 -m venv /tmp/pe-test-env
+          /tmp/pe-test-env/bin/python -m pip install -r pc/requirements-archive.txt
+          /tmp/pe-test-env/bin/python -m unittest discover -s pc -p 'test_*.py' -v
 
       - name: Generate Xcode project
         working-directory: ios/App
@@ -126,7 +128,7 @@ jobs:
         timeout-minutes: 5
         run: |
           set -o pipefail
-          swiftc -DDEBUG ios/App/App/ExportPlanner.swift ios/App/App/FileHasher.swift ios/App/App/ManifestStore.swift ios/App/App/TestSupport.swift tests/CoreTests.swift -o /tmp/pe-core-tests 2>&1 | tee core-compile.log
+          swiftc -DDEBUG ios/App/App/ExportPlanner.swift ios/App/App/TestSupport.swift tests/CoreTests.swift -o /tmp/pe-core-tests 2>&1 | tee core-compile.log
 
       - name: Core regression run (isolated)
         timeout-minutes: 5

@@ -23,11 +23,11 @@ struct HomeView: View {
             }
             .alert("确认清空暂存区？", isPresented: $showCleanConfirm) {
                 Button("取消", role: .cancel) {}
-                Button("删除全部照片文件", role: .destructive) {
+                Button("清空暂存区", role: .destructive) {
                     state.cleanStaging()
                 }
             } message: {
-                Text("红线：确认电脑端已拉取并校验全 PASS 再删——删除后手机端不再有这些照片（电脑端 export-report.csv 留有全部哈希记录），将释放约 \(bytesString(state.storageScan.bytes))。")
+                Text("确认电脑已拉完并能打开这一批文件，再删除手机暂存区里的副本。")
             }
         }
         .navigationViewStyle(.stack)
@@ -78,7 +78,7 @@ struct HomeView: View {
             Label("待送电脑", systemImage: "internaldrive")
                 .font(.headline)
             if state.storageScan.scanned {
-                Text("照片 \(state.storageScan.photos) 个 · \(bytesString(state.storageScan.bytes))")
+                Text("照片和视频共 \(state.storageScan.photos) 个 · \(bytesString(state.storageScan.bytes))")
                     .font(.subheadline)
             } else {
                 HStack(spacing: 8) {
@@ -89,7 +89,7 @@ struct HomeView: View {
                 }
             }
             if state.storageScan.scanned, state.storageScan.photos == 0 {
-                Text("暂存区是空的：手机上没有存任何照片")
+                Text("没有待拉取的照片或视频")
                     .font(.footnote)
                     .foregroundColor(.green)
             }

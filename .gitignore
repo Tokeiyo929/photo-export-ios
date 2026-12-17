@@ -16,3 +16,6 @@ Thumbs.db
 __pycache__/
 *.pyc
 rel14.json
+
+# 本机设备识别缓存
+pc/.resolved-app.txt

@@ -43,7 +43,7 @@ def main() -> int:
         mode = "index（v4 传送带，电脑端现算哈希留档）"
     else:
         pe_common.log("目录里既没有 manifest.csv 也没有 index.txt。")
-        pe_common.log("旧版 App：拖出的目录应含 manifest.csv；v4 App：请拖 Library/Application Support/PhotoExport/（photos/ 与 index.txt 在里面）。")
+        pe_common.log("verify.py 用于带旧版清单的备份。本批原片可用 archive.py 预览去重与归档。")
         return 2
     pe_common.log(f"清单模式：{mode}")
     report_path = pe_common.default_report_path(folder)

@@ -2,13 +2,7 @@ import Foundation
 import ImageIO
 import AVFoundation
 
-/// 传送带语义的照片搬运（v4，2026-11-18）：
-///   相册/直投/扩展 → 「导入」落点 → **移动**进暂存区 photos/日期/ → 电脑拉取 → 清空。
-/// 手机端**没有任何账本**——不算哈希、不写清单、不登记。账在电脑端：
-/// pull.py 拉取时逐文件算 SHA-256 落 export-report.csv，按「文件名+大小」跳过已拿到的。
-/// 为什么不算哈希：清单哈希链证明的只是「传输没坏」，从未拦住真正的丢失
-/// （Live 图变 JPEG 时清单如实记了 JPEG 的哈希，两边一致照样全 PASS）；
-/// 而它带来的代价是每个大文件几十秒的等待和整套状态机（「5 个待拉取永远清不掉」）。
+/// 将文件夹导入、系统直投和分享扩展的文件移入按日期组织的暂存区。
 enum SharedIn {
 
     /// 内部状态文件统一归 store（App Support）/logs/：用户可见的 Documents 只留「导入」文件夹
@@ -16,10 +10,6 @@ enum SharedIn {
         let dir = storeURL.appendingPathComponent("logs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
-
-    static func extLastURL(_ storeURL: URL) -> URL {
-        logsDirectory(storeURL).appendingPathComponent("share-ext-last.txt")
     }
 
     static func lastResultURL(_ storeURL: URL) -> URL {
@@ -41,7 +31,7 @@ enum SharedIn {
     /// **不再读队列**——扩展先落盘再记账，但记账本身出过丢行事故；现在收件箱里有什么
     /// 就搬什么，队列文件直接销毁（账本时代结束）。
     static func drain(storeURL: URL, onFile: ((Int, Int, String) -> Void)? = nil) -> DrainResult {
-        forwardExtensionLog(storeURL: storeURL)
+        forwardExtensionLog()
         let fm = FileManager.default
         guard let inbox = SharedGroup.inboxDirectory() else {
             ExportLog.write("GROUP drain: \(SharedGroup.lastProbeDescription)")
@@ -92,7 +82,12 @@ enum SharedIn {
             files += items.filter { !$0.hasDirectoryPath && !$0.lastPathComponent.hasPrefix(".") }
         }
         if let items = try? fm.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil) {
-            files += items.filter { !$0.hasDirectoryPath && !$0.lastPathComponent.hasPrefix(".") }
+            files += items.filter {
+                let name = $0.lastPathComponent
+                return !$0.hasDirectoryPath && !name.hasPrefix(".")
+                    && !["manifest.csv", "index.txt"].contains(name)
+                    && !name.hasPrefix("share-") && !name.hasPrefix("export-log")
+            }
         }
         guard !files.isEmpty else { return DrainResult() }
         return staged(files, storeURL: storeURL, tag: "FOLDER", label: "导入夹", onFile: onFile)
@@ -192,19 +187,14 @@ enum SharedIn {
 
     /// 扩展的现场日志转写进主日志：分享扩展崩了没有任何报告渠道，这是它把
     /// 证据带出设备的唯一通道（转写完即删，下次分享重新积累）。
-    private static func forwardExtensionLog(storeURL: URL) {
+    private static func forwardExtensionLog() {
         guard let root = SharedGroup.container(),
               let raw = try? String(contentsOf: root.appendingPathComponent("share-log.txt"),
                                     encoding: .utf8),
               !raw.isEmpty else { return }
-        var last = ""
         for line in raw.split(separator: "\n") {
             ExportLog.write(String(line))
-            if line.contains("EXT ") { last = String(line) }
         }
-        // 扩展最后一行落 logs（首页卡片显示）：主 App 看到 0 项时，
-        // 对比「EXT container resolved=…」就能判断是不是写了另一个容器
-        try? Data(last.utf8).write(to: extLastURL(storeURL))
         try? FileManager.default.removeItem(at: root.appendingPathComponent("share-log.txt"))
     }
 }

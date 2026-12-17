@@ -7,6 +7,7 @@ import csv
 import hashlib
 import io
 import os
+import stat
 import sys
 import time
 import zipfile
@@ -38,7 +39,6 @@ class ManifestRow:
 @dataclass
 class VerifySummary:
     passed: int = 0
-    skipped_verified: int = 0
     failed: int = 0
     missing: int = 0
     extra: int = 0
@@ -140,11 +140,9 @@ def local_path(folder: Path, relative_path: str) -> Path:
 
 
 def verify_folder(folder: Path, manifest_path: Optional[Path] = None,
-                  hash_existing: bool = True,
                   progress=None) -> Tuple[List[dict], VerifySummary]:
     """对已拉取的文件夹逐文件校验。
-    返回 (报告行, 总结)。result: PASS / SKIP-VERIFIED / FAIL / MISSING / EXTRA。
-    hash_existing=False 时（pull.py 的续跑快速路径），同大小文件只比对大小不重算哈希。"""
+    返回报告行和总结。"""
     manifest_path = manifest_path or folder / MANIFEST_NAME
     summary = VerifySummary()
     report: List[dict] = []
@@ -173,14 +171,6 @@ def verify_folder(folder: Path, manifest_path: Optional[Path] = None,
                                       f"大小不符 清单={row.size} 实际={actual_size}"))
             if progress:
                 progress(relative_path, "FAIL")
-            continue
-        if not hash_existing:
-            summary.skipped_verified += 1
-            summary.total_bytes += actual_size
-            report.append(_report_row(relative_path, row.sha256, "(fast-resume)", actual_size,
-                                      "SKIP-VERIFIED", "同大小，未重算哈希（--fast-resume）"))
-            if progress:
-                progress(relative_path, "SKIP-VERIFIED")
             continue
         actual_sha = sha256_file(target)
         if actual_sha == row.sha256:
@@ -213,7 +203,7 @@ def verify_folder_index(folder: Path, index_path: Optional[Path] = None,
     """v4 传送带目录校验：手机端没有哈希账本，基线只有 index.txt 的「大小+相对路径」。
     逐文件查存在+大小，SHA-256 由电脑现算（expected=actual 一并落报告，作为留档基线）。
     result: PASS（大小符+哈希已留档）/ FAIL / MISSING / EXTRA。
-    「传输没坏」的强证明仍由 pull 时现算哈希与 --compare-orphans 原图对照承担。"""
+    历史清单未记录手机端哈希，报告中的哈希用于今后的复验。"""
     index_path = index_path or folder / INDEX_NAME
     summary = VerifySummary()
     report: List[dict] = []
@@ -315,3 +305,21 @@ def ensure_utf8_stdout() -> None:
 def default_report_path(folder: Path) -> Path:
     # 固定一个报告文件名、每次覆盖：目录里永远只有一份报告，不再按时间戳堆积
     return folder / "export-report.csv"
+
+def numbered(path: Path, number: int) -> Path:
+    return path if number == 0 else path.with_name(f"{path.stem} ({number}){path.suffix}")
+
+
+def publish_file(part: Path, target: Path) -> None:
+    # Windows rename 和 POSIX link 都拒绝覆盖已存在的文件。
+    if os.name == "nt":
+        part.rename(target)
+    else:
+        os.link(part, target)
+
+def is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if not path.exists():
+        return False
+    return bool(getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)

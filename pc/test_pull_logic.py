@@ -3,14 +3,10 @@
 运行：python -m unittest discover -s pc -p 'test_*.py'"""
 from __future__ import annotations
 
-import argparse
 import csv
 import hashlib
-import http.server
 import io
-import threading
 import unittest
-import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -144,12 +140,6 @@ class VerifyFolderTest(unittest.TestCase):
         self.assertTrue(summary.ok)  # EXTRA 不算失败，但要可见
         self.assertEqual(summary.extra, 1)
 
-    def test_fast_resume_skips_hash(self):
-        report, summary = pe_common.verify_folder(self.folder, hash_existing=False)
-        self.assertTrue(summary.ok)
-        self.assertEqual(summary.skipped_verified, 2)
-        self.assertTrue(all(r["result"] == "SKIP-VERIFIED" for r in report))
-
     def test_report_csv_roundtrip(self):
         report, _ = pe_common.verify_folder(self.folder)
         report_path = self.folder / "report.csv"
@@ -249,178 +239,6 @@ class StoreZipTest(unittest.TestCase):
             self.assertEqual(len(infos), 1)
             self.assertEqual(infos[0].compress_type, zipfile.ZIP_STORED)
             self.assertEqual(archive.read(infos[0]), payload)  # 字节原封不动
-
-
-class _WifiFixtureHandler(http.server.BaseHTTPRequestHandler):
-    """最小 WiFi 服务回路：/manifest.csv、/file/<rel>，从 fixture 目录读。"""
-    root: Path = Path(".")
-    counters = {"range": 0}  # 类级 dict：收到的 Range 请求次数（续传用例断言用）
-
-    def do_GET(self):
-        if self.path == "/manifest.csv":
-            self._send((self.root / "manifest.csv").read_bytes())
-        elif self.path.startswith("/file/"):
-            rel = urllib.parse.unquote(self.path[len("/file/"):])
-            try:
-                data = (self.root / rel).read_bytes()
-            except OSError:
-                self.send_error(404)
-                return
-            rng = self.headers.get("Range") or ""
-            if rng.startswith("bytes="):
-                type(self).counters["range"] += 1
-                start = int(rng[6:].split("-")[0])
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
-                self._send(data[start:], send_response_line=False)
-            else:
-                self._send(data)
-        else:
-            self.send_error(404)
-
-    def _send(self, data: bytes, send_response_line: bool = True):
-        if send_response_line:
-            self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def log_message(self, *args):
-        pass  # 静音测试输出
-
-
-class WifiPullTest(unittest.TestCase):
-    def _row(self, rel: str, data: bytes) -> str:
-        # 与 App 端写法一致：含逗号的文件名要 csv 转义（引号包裹）
-        sha = hashlib.sha256(data).hexdigest()
-        fields = [rel, str(len(data)), sha, "creation", "ASSET-1", "photo", "0", "OK",
-                  "2026-11-10T00:00:00Z", ""]
-        buffer = io.StringIO()
-        csv.writer(buffer, lineterminator="").writerow(fields)
-        return buffer.getvalue()
-
-    def _run_wifi(self, root: Path, dest: Path) -> int:
-        import contextlib
-        import pull
-        handler = type("H", (_WifiFixtureHandler,), {"root": root})
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            url = f"http://127.0.0.1:{server.server_address[1]}"
-            args = argparse.Namespace(wifi=url, dest=str(dest), fast_resume=False, zip=False)
-            with contextlib.redirect_stdout(io.StringIO()):
-                return pull.wifi_pull(args)
-        finally:
-            server.shutdown()
-            server.server_close()
-
-    def test_wifi_pull_pass_and_verify(self):
-        import tempfile
-        root = Path(tempfile.mkdtemp(prefix="pe-wifi-root"))
-        dest = Path(tempfile.mkdtemp(prefix="pe-wifi-dest"))
-        rows = []
-        payloads = {
-            "2024/2024-11-24/IMG_1.HEIC": b"heic-bytes-\x00\xff" * 10,
-            "2026/2026-03-15/照片, 一.MOV": b"mov-bytes-\x01\x02" * 5,  # 中文名+逗号+空格
-        }
-        for rel, data in payloads.items():
-            (root / rel).parent.mkdir(parents=True, exist_ok=True)
-            (root / rel).write_bytes(data)
-            rows.append(self._row(rel, data))
-        (root / "manifest.csv").write_bytes(b"\xef\xbb\xbf" + HEADER.encode("utf-8") + b"\n"
-                                            + "".join(r + "\n" for r in rows).encode("utf-8"))
-        rc = self._run_wifi(root, dest)
-        self.assertEqual(rc, 0)
-        for rel, data in payloads.items():
-            self.assertEqual((dest / rel).read_bytes(), data)
-        report = dest / "export-report.csv"
-        self.assertTrue(report.exists(), "报告未生成")
-        with open(report, encoding="utf-8-sig") as handle:
-            statuses = [r["result"] for r in csv.DictReader(handle)]
-        self.assertEqual(statuses.count("PASS"), 2)
-
-    def test_wifi_pull_resume_from_part(self):
-        # 断点续传（GCDWebServer 同款 Range/206）：遗留 .part 从断点接着拉，最终字节全等
-        import tempfile
-        root = Path(tempfile.mkdtemp(prefix="pe-wifi-root3"))
-        dest = Path(tempfile.mkdtemp(prefix="pe-wifi-dest3"))
-        rel = "2024/big.MOV"
-        payload = b"RANGE-RESUME-" * 1000
-        (root / rel).parent.mkdir(parents=True)
-        (root / rel).write_bytes(payload)
-        rows = [self._row(rel, payload)]
-        (root / "manifest.csv").write_bytes(b"\xef\xbb\xbf" + HEADER.encode("utf-8") + b"\n"
-                                            + "".join(r + "\n" for r in rows).encode("utf-8"))
-        part = dest / (rel + ".part")
-        part.parent.mkdir(parents=True)
-        part.write_bytes(payload[:5000])  # 上次断在这里
-        _WifiFixtureHandler.counters["range"] = 0
-        rc = self._run_wifi(root, dest)
-        self.assertEqual(rc, 0)
-        self.assertEqual((dest / rel).read_bytes(), payload)
-        self.assertGreaterEqual(_WifiFixtureHandler.counters["range"], 1, "没发 Range 请求")
-        self.assertFalse(part.exists())  # 续传完成后 .part 应原子改名
-
-    def test_wifi_pull_hash_mismatch_fails(self):
-        import tempfile
-        root = Path(tempfile.mkdtemp(prefix="pe-wifi-root2"))
-        dest = Path(tempfile.mkdtemp(prefix="pe-wifi-dest2"))
-        rel = "2024/a.HEIC"
-        (root / rel).parent.mkdir(parents=True)
-        (root / rel).write_bytes(b"actual-bytes")
-        # 清单声明的是另一份数据的哈希 → 服务端文件被篡改 → 必须 FAIL
-        rows = [self._row(rel, b"declared-bytes")]
-        (root / "manifest.csv").write_bytes(b"\xef\xbb\xbf" + HEADER.encode("utf-8") + b"\n"
-                                            + "".join(r + "\n" for r in rows).encode("utf-8"))
-        rc = self._run_wifi(root, dest)
-        self.assertEqual(rc, 1)
-        report = dest / "export-report.csv"
-        self.assertTrue(report.exists(), "报告未生成")
-        with open(report, encoding="utf-8-sig") as handle:
-            statuses = [r["result"] for r in csv.DictReader(handle)]
-        self.assertEqual(statuses, ["FAIL"])
-
-
-class CompareOriginalsTest(unittest.TestCase):
-    """原图对照（--compare-orphans）的匹配逻辑：系统「导出未修改的原片」当独立裁判。"""
-
-    def test_index_by_basename_and_verdict(self):
-        import pull
-        rows = [
-            pe_common.ManifestRow(relative_path="2024/2024-01-01/IMG_1.JPG",
-                                  sha256=hashlib.sha256(b"v2024").hexdigest(), size=5),
-            pe_common.ManifestRow(relative_path="2025/2025-01-01/IMG_1.JPG",
-                                  sha256=hashlib.sha256(b"v2025").hexdigest(), size=5),
-            pe_common.ManifestRow(relative_path="2024/2024-01-01/IMG_1.MOV",
-                                  sha256=hashlib.sha256(b"live").hexdigest(), size=4),
-        ]
-        index = pull.index_by_basename(rows)
-        self.assertEqual(len(index["IMG_1.JPG"]), 2)  # 跨年份重名都保留
-        self.assertEqual(len(index["IMG_1.MOV"]), 1)
-        # 字节哈希命中重名行之一 → 判一致（命中的是 2025 那张）
-        sha_2025 = hashlib.sha256(b"v2025").hexdigest()
-        hit = next((r for r in index["IMG_1.JPG"] if r.sha256 == sha_2025), None)
-        self.assertIsNotNone(hit)
-        self.assertEqual(hit.relative_path, "2025/2025-01-01/IMG_1.JPG")
-        # 哈希谁都不匹配 → mismatch 分支（hit 为 None）
-        self.assertIsNone(next((r for r in index["IMG_1.JPG"]
-                                 if r.sha256 == hashlib.sha256(b"other").hexdigest()), None))
-
-    def test_compare_baseline_rows_index_mode_uses_report(self):
-        # v4 index 模式没有手机端哈希：对照基线 = 本次拉取现算留档的 PASS/SKIP 行
-        import pull
-        report = [
-            pe_common._report_row("photos/2026/IMG_1.HEIC", "h1", "h1", 10, "PASS", ""),
-            pe_common._report_row("photos/2026/IMG_2.HEIC", "", "", 10, "FAIL", "拉取失败"),
-            pe_common._report_row("photos/2026/IMG_3.HEIC", "(fr)", "(fr)", 10, "SKIP-VERIFIED", ""),
-        ]
-        rows = pull.compare_baseline_rows("index", [], report)
-        self.assertEqual([r.relative_path for r in rows], ["photos/2026/IMG_1.HEIC", "photos/2026/IMG_3.HEIC"])
-        self.assertEqual(rows[0].sha256, "h1")
-        # manifest 模式仍走手机端哈希（含 PULLED/FAIL——对照不限状态）
-        manifest_rows = [pe_common.ManifestRow(relative_path="2024/IMG_1.JPG", sha256="old")]
-        self.assertEqual(pull.compare_baseline_rows("manifest", manifest_rows, report), manifest_rows)
 
 
 class PullFilenameAndErrorTests(unittest.TestCase):

@@ -11,7 +11,7 @@ enum AppStorage {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    /// 内部文件根（index.txt / photos/ / logs/）
+    /// 内部文件根（photos/ / logs/）
     static var storeURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("PhotoExport", isDirectory: true)
@@ -30,34 +30,58 @@ enum AppStorage {
     /// 暂存区：等待电脑拉取的照片（photos/日期/…）。拉完清空，这就是它的全部语义。
     static var stagingURL: URL { storeURL.appendingPathComponent("photos", isDirectory: true) }
 
-    /// 暂存区文件清单（size<TAB>相对路径）：iOS 27 AFC 列目录被拒，电脑按名读的枚举替代。
-    /// 由占用统计的后台全树实测重建，不自增修补——崩溃自愈，清空后为空。
-    static var indexURL: URL { storeURL.appendingPathComponent("index.txt") }
+    static func prepare() {
+        collectYearFolders(root: documentsURL)
+        migrateLegacyDocuments()
+        collectYearFolders(root: storeURL)
+        _ = importFolderURL
+    }
 
-    /// v4 一次性迁移：Documents 里的 photos//logs/ 搬进 App Support；
-    /// 旧账本 manifest.csv **归档**进 logs/（v4 传送带语义不再有清单，电脑端已有历史副本）。
-    /// 幂等：photos 或 logs 已在 store 就不再动（半途残留下次补搬）。
-    /// Inbox/（系统直投落点）留在 Documents——系统只往那里拷。
-    static func migrateLegacyDocuments() {
+    private static func collectYearFolders(root: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+        let years = items.filter { url in
+            let name = url.lastPathComponent
+            guard name == "UNDATED" || (name.count == 4 && Int(name) != nil) else { return false }
+            return (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        }
+        if !years.isEmpty {
+            let photos = root.appendingPathComponent("photos", isDirectory: true)
+            try? fm.createDirectory(at: photos, withIntermediateDirectories: true)
+            for year in years {
+                try? fm.moveItem(at: year, to: photos.appendingPathComponent(year.lastPathComponent))
+            }
+        }
+        for file in items where !file.hasDirectoryPath {
+            let name = file.lastPathComponent
+            if name.hasPrefix("share-") || name.hasPrefix("export-log") {
+                let logs = SharedIn.logsDirectory(storeURL)
+                try? fm.moveItem(at: file, to: logs.appendingPathComponent(name))
+            }
+        }
+    }
+
+    /// 搬运旧容器时保留两边已有的文件，遗留 photos/ 也能由 PC 读取。
+    private static func migrateLegacyDocuments() {
         let fm = FileManager.default
         let docs = documentsURL
         let store = storeURL
-        guard !fm.fileExists(atPath: store.appendingPathComponent("photos").path) else { return }
         var moved: [String] = []
         for name in ["photos", "logs"] {
             let src = docs.appendingPathComponent(name)
             guard fm.fileExists(atPath: src.path) else { continue }
             let dst = store.appendingPathComponent(name)
-            try? fm.removeItem(at: dst) // 上次半途而废的残留先清掉再搬
+            guard !fm.fileExists(atPath: dst.path) else { continue }
             if (try? fm.moveItem(at: src, to: dst)) != nil { moved.append(name) }
         }
         // 旧账本归档：不再参与任何流程，留着给历史拉取对账
         let oldManifest = docs.appendingPathComponent("manifest.csv")
         if fm.fileExists(atPath: oldManifest.path) {
             let stamp = Int(Date().timeIntervalSince1970)
-            try? fm.moveItem(at: oldManifest,
-                             to: SharedIn.logsDirectory(store).appendingPathComponent("manifest-archive-\(stamp).csv"))
-            moved.append("manifest.csv(归档)")
+            let archive = SharedIn.logsDirectory(store).appendingPathComponent("manifest-archive-\(stamp).csv")
+            if (try? fm.moveItem(at: oldManifest, to: archive)) != nil {
+                moved.append("manifest.csv")
+            }
         }
         if !moved.isEmpty {
             ExportLog.write("MIGRATE4 store=\(store.path) moved=[\(moved.joined(separator: ","))]")

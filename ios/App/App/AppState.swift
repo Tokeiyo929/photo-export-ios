@@ -16,18 +16,13 @@ final class AppState: ObservableObject {
     @Published var cleaning = false
     @Published var cleanResult: CleanResult?
 
-    private var autoTestScheduled = false
+    private let fileQueue = DispatchQueue(label: "PhotoExport.files", qos: .utility)
 
     static let iso: ISO8601DateFormatter = ISO8601DateFormatter()
 
     /// 首页「导入照片」卡片状态
-    @Published var sharePending = 0
-    @Published var shareContainerOK = true
-    @Published var shareProbe = ""
     @Published var shareLastLine = ""
-    @Published var shareExtLine = ""
     /// 一次截图定位 0 项原因：主 App 落到的组名 + 收件/导入摘要
-    @Published var shareGroup = ""
     @Published var shareDiag = ""
 
     /// 「导入」文件夹（主通道）+ 分享扩展 + 直投 Inbox 的收件落位：
@@ -37,7 +32,7 @@ final class AppState: ObservableObject {
         let store = AppStorage.storeURL
         _ = AppStorage.importFolderURL // 顺手保证「导入」文件夹在文件 App 里可见
         shareLastLine = "正在导入…" // 点按钮立即有反馈
-        Task.detached(priority: .utility) { [weak self] in
+        fileQueue.async { [weak self] in
             let progress: (Int, Int, String) -> Void = { done, total, name in
                 DispatchQueue.main.async {
                     self?.shareLastLine = "正在导入 \(done)/\(total)：\(name)"
@@ -54,18 +49,12 @@ final class AppState: ObservableObject {
             let ok = SharedGroup.container() != nil
             let pending = SharedGroup.pendingCount()
             let probe = SharedGroup.lastProbeDescription
-            let group = SharedGroup.resolvedGroupName
             let diag = SharedIn.lastDiagnostics
             let stamp = Self.iso.string(from: Date())
             ExportLog.write("DRAIN staged=\(imported) failed=\(failed) pending=\(pending) containerOK=\(ok) probe=\(probe) diag=\(diag)")
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.shareContainerOK = ok
-                self.sharePending = pending
-                self.shareProbe = probe
-                self.shareGroup = group
                 self.shareDiag = diag
-                self.shareExtLine = (try? String(contentsOf: SharedIn.extLastURL(store), encoding: .utf8)) ?? ""
                 self.refreshStorage(force: true)
                 if imported > 0 {
                     self.shareLastLine = "\(stamp) 已入暂存 \(imported) 个文件，等电脑拉取"
@@ -95,7 +84,7 @@ final class AppState: ObservableObject {
             return
         }
         let store = AppStorage.storeURL
-        Task.detached(priority: .utility) { [weak self] in
+        fileQueue.async { [weak self] in
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
@@ -104,11 +93,9 @@ final class AppState: ObservableObject {
                 // 里的文件搬走；不在沙盒里的路径同理只许拷不许移
                 let insideDocuments = url.path.hasPrefix(documents.path + "/")
                 if scoped || !insideDocuments {
-                    let staged = documents.appendingPathComponent("Inbox", isDirectory: true)
-                        .appendingPathComponent(url.lastPathComponent)
-                    try FileManager.default.createDirectory(at: staged.deletingLastPathComponent(),
-                                                            withIntermediateDirectories: true)
-                    try? FileManager.default.removeItem(at: staged)
+                    let inbox = documents.appendingPathComponent("Inbox", isDirectory: true)
+                    try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+                    let (_, staged) = SharedIn.diskSafeName(url.lastPathComponent, in: inbox)
                     try FileManager.default.copyItem(at: url, to: staged)
                     source = staged
                 }
@@ -124,8 +111,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    var documentsURL: URL { AppStorage.documentsURL }
-
     /// CI 构建号（Info.plist PEBuild，workflow 注入）；本地开发显示 dev。
     var buildLabel: String {
         let build = Bundle.main.object(forInfoDictionaryKey: "PEBuild") as? String ?? ""
@@ -140,15 +125,7 @@ final class AppState: ObservableObject {
         setvbuf(stdout, nil, _IOLBF, 0) // 行缓冲：console 重定向到文件时也能逐行看到输出
         print("PE BOOT: args=\(ProcessInfo.processInfo.arguments) debug=\(_isDebugAssertConfiguration())")
         ExportLog.write("BOOT build=\(buildLabel) args=\(ProcessInfo.processInfo.arguments.joined(separator: " "))")
-        // 迁移链（都幂等，按历史状态各取所需）：
-        // ① 收编 Documents 根的散落年份目录/内部文件（无清单可改，纯移动）
-        collectYearDirs(root: AppStorage.documentsURL)
-        // ② photos//logs/ 搬进 App Support；旧账本 manifest.csv 归档进 logs/
-        AppStorage.migrateLegacyDocuments()
-        // ③ store 里万一也有散落目录（半途迁移等），同样收编
-        collectYearDirs(root: AppStorage.storeURL)
-        // ④ 「导入」文件夹必须在文件 App 里一直可见（用户的主入口）
-        _ = AppStorage.importFolderURL
+        AppStorage.prepare()
         // 首次占用统计（后台节流）
         refreshStorage()
         // 上次导入结果（跨重启可见）
@@ -156,8 +133,6 @@ final class AppState: ObservableObject {
         let legacyRoot = { (name: String) in AppStorage.documentsURL.appendingPathComponent(name) }
         shareLastLine = (try? String(contentsOf: SharedIn.lastResultURL(store), encoding: .utf8))
             ?? (try? String(contentsOf: legacyRoot("share-last.txt"), encoding: .utf8)) ?? ""
-        shareExtLine = (try? String(contentsOf: SharedIn.extLastURL(store), encoding: .utf8))
-            ?? (try? String(contentsOf: legacyRoot("share-ext-last.txt"), encoding: .utf8)) ?? ""
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-autoTest") {
@@ -171,47 +146,6 @@ final class AppState: ObservableObject {
         ExportLog.write("GROUP \(SharedGroup.lastProbeDescription)")
     }
 
-    // MARK: - 目录布局（v4：内部文件住 App Support，Documents 只留「导入」文件夹）
-
-    /// 收编（幂等，Documents 与 store 各跑一次）：老版本把照片年份目录和
-    /// share-*/export-log* 散在根目录——年份目录整体挪进 photos/，内部文件挪进 logs/。
-    /// 无账本可改（v4 不再有清单），纯移动。
-    private func collectYearDirs(root: URL) {
-        let fm = FileManager.default
-        let photos = root.appendingPathComponent("photos", isDirectory: true)
-        if !fm.fileExists(atPath: photos.path) {
-            try? fm.createDirectory(at: photos, withIntermediateDirectories: true)
-        }
-        var movedDirs: [String] = []
-        if let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-            for url in items {
-                let name = url.lastPathComponent
-                if name == "Inbox" || name == "photos" || name == "logs" || name == "导入" { continue }
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                guard (try? fm.moveItem(at: url, to: photos.appendingPathComponent(name))) != nil else { continue }
-                movedDirs.append(name)
-            }
-        }
-        moveAuxFilesToLogs(root: root)
-        if !movedDirs.isEmpty {
-            ExportLog.write("MIGRATE collect root=\(root.lastPathComponent) dirs=[\(movedDirs.joined(separator: ","))]")
-        }
-    }
-
-    /// 根目录散落的内部文件（share-*/export-log*）归 logs/
-    private func moveAuxFilesToLogs(root: URL) {
-        let fm = FileManager.default
-        let logs = SharedIn.logsDirectory(root)
-        guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
-        for url in items {
-            let name = url.lastPathComponent
-            let isAux = name.hasPrefix("share-") || name.hasPrefix("export-log")
-            guard isAux, !url.hasDirectoryPath else { continue }
-            try? fm.moveItem(at: url, to: logs.appendingPathComponent(name))
-        }
-    }
-
     // MARK: - 手机上占用了多少
 
     struct StorageScan {
@@ -222,53 +156,43 @@ final class AppState: ObservableObject {
 
     @Published var storageScan = StorageScan()
     @Published var scanningStorage = false
-    /// 节流：全树枚举在千文件级也要几百毫秒，别每次回前台都跑（成熟同步客户端
-    /// 从不在 UI 路径上 walk 文件系统——Nextcloud 只读索引库；这里用 30s 节流近似）
-    private static var lastScanAt = Date.distantPast
+    private var lastScanAt = Date.distantPast
+    private var scanAgain = false
 
-    /// 实测暂存区（photos/）+ Documents 的导入夹/Inbox/散落文件的个数与字节——
-    /// 「待送电脑 N 个」就是它。拉完清空归零，传送带语义一目了然。
-    /// 顺带重建 index.txt（size<TAB>相对路径 一行一个）：iOS 27 的 AFC 列目录被拒
-    /// （libimobiledevice#1490 生态问题），电脑只能按名读——这份清单就是拉取的枚举替代。
-    /// 每次全量重建（不自增修补）：崩溃/半途状态自愈；暂存区常态很小，代价可忽略。
     func refreshStorage(force: Bool = false) {
-        guard !scanningStorage else { return }
-        guard force || Date().timeIntervalSince(Self.lastScanAt) >= 30 else { return }
+        if scanningStorage {
+            scanAgain = scanAgain || force
+            return
+        }
+        guard force || Date().timeIntervalSince(lastScanAt) >= 30 else { return }
         scanningStorage = true
-        let store = AppStorage.storeURL
         let documents = AppStorage.documentsURL
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        let roots = [AppStorage.stagingURL] + ["导入", "Inbox", "photos"].map {
+            documents.appendingPathComponent($0, isDirectory: true)
+        }
+        fileQueue.async { [weak self] in
             var scan = StorageScan()
-            let fm = FileManager.default
-            let logsPrefix = SharedIn.logsDirectory(store).path + "/"
-            var indexLines: [String] = []
-            let stagingPrefix = AppStorage.stagingURL.path + "/"
-            for root in [store, documents] {
-                if let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
-                    for case let url as URL in walker {
-                        let path = url.path
-                        if path.hasPrefix(logsPrefix) { continue }
-                        guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                              vals.isRegularFile == true else { continue }
-                        scan.photos += 1
-                        scan.bytes += Int64(vals.fileSize ?? 0)
-                        if path.hasPrefix(stagingPrefix) {
-                            let rel = String(path.dropFirst(stagingPrefix.count))
-                            // 相对路径按 store 根写（带 photos/ 前缀），与 PC 端路径推导对齐
-                            indexLines.append("\(vals.fileSize ?? 0)\tphotos/\(rel)")
-                        }
-                    }
+            let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey]
+            for root in roots {
+                guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                                                  options: .skipsHiddenFiles) else { continue }
+                for case let url as URL in walker {
+                    guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+                    scan.photos += 1
+                    scan.bytes += Int64(values.fileSize ?? 0)
                 }
             }
-            Self.lastScanAt = Date()
             scan.scanned = true
-            try? Data(indexLines.joined(separator: "\n").utf8)
-                .write(to: AppStorage.indexURL, options: .atomic)
-            ExportLog.write("INDEX rebuilt files=\(indexLines.count) stagingBytes=\(scan.bytes)")
+            let result = scan
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.lastScanAt = Date()
                 self.scanningStorage = false
-                self.storageScan = scan
+                self.storageScan = result
+                if self.scanAgain {
+                    self.scanAgain = false
+                    self.refreshStorage(force: true)
+                }
             }
         }
     }
@@ -280,7 +204,7 @@ final class AppState: ObservableObject {
     func cleanStaging() {
         guard !cleaning else { return }
         cleaning = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        fileQueue.async { [weak self] in
             let fm = FileManager.default
             var result = CleanResult()
             let photos = AppStorage.stagingURL
@@ -315,8 +239,6 @@ final class AppState: ObservableObject {
 
     #if DEBUG
     private func scheduleAutoTest() {
-        guard !autoTestScheduled else { return }
-        autoTestScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
             var lines: [String] = []
