@@ -94,15 +94,72 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(incomplete, 0)
             with patch("send2trash.send2trash", side_effect=lambda paths: [Path(path).unlink() for path in paths]):
                 archive.apply(source, dest, keep, duplicate)
-            self.assertEqual(sorted(p.name for p in (dest / "2025_11").iterdir()), ["a.mov", "a.png", "c.mov", "c.png"])
+            self.assertEqual(sorted(p.name for p in (dest / "2025.11").iterdir()), ["a.mov", "a.png", "c.mov", "c.png"])
             self.assertEqual(list(archive.source_assets(source)), [])
+
+    def test_heic_live_pairs_move_into_separate_years_and_take_priority_over_still(self):
+        from PIL import Image
+        from pillow_heif import register_heif_opener
+        register_heif_opener()
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, dest = root / "PhotoExport", root / "PhotoArchive"
+            for year in ("2025", "2026"):
+                day = source / "photos" / year / f"{year}-06-15"
+                day.mkdir(parents=True)
+                Image.new("RGB", (24, 24), (15, 35, 85)).save(day / "IMG_001.HEIC", format="HEIF")
+                (day / "IMG_001.MOV").write_bytes(year.encode())
+            extra = source / "still.HEIC"
+            extra.write_bytes((day / "IMG_001.HEIC").read_bytes())
+            keep, duplicate, incomplete = archive.plan(source)
+            self.assertEqual(duplicate, [extra])
+            self.assertEqual(incomplete, 0)
+            with patch("send2trash.send2trash", side_effect=lambda paths: [Path(p).unlink() for p in paths]):
+                archive.apply(source, dest, keep, duplicate)
+            self.assertFalse(any(p.is_file() for p in source.rglob("*")))
+            for year in ("2025", "2026"):
+                month = dest / f"{year}.6"
+                self.assertTrue((month / "IMG_001.HEIC").is_file())
+                self.assertEqual((month / "IMG_001.MOV").read_bytes(), year.encode())
+
+    def test_standalone_movie_does_not_attach_to_unrelated_photo(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, dest = root / "batch", root / "archive"
+            still = source / "a" / "x.png"
+            self.make_image(still, "image")
+            movie = source / "x.MOV"
+            movie.write_bytes(b"unrelated")
+            archive.apply(source, dest, [("2026.6", [still]), ("2026.6", [movie])], [])
+            self.assertEqual((dest / "2026.6" / "x (1).MOV").read_bytes(), b"unrelated")
+
+    def test_confirm_cancel_and_apply_with_exif_date(self):
+        from PIL import Image
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, dest = root / "batch", root / "archive"
+            source.mkdir()
+            still = source / "photo.jpg"
+            exif = Image.Exif()
+            exif[34665] = {36867: "2025:06:25 12:15:00"}
+            Image.new("RGB", (16, 16)).save(still, exif=exif)
+            original = still.read_bytes()
+            args = ["archive.py", "--source", str(source), "--dest", str(dest), "--confirm"]
+            with patch("sys.argv", args), patch("builtins.input", return_value=""):
+                self.assertEqual(archive.main(), 0)
+            self.assertFalse(dest.exists())
+            self.assertTrue(still.exists())
+            with patch("sys.argv", args), patch("builtins.input", return_value="y"):
+                self.assertEqual(archive.main(), 0)
+            self.assertFalse(still.exists())
+            self.assertEqual((dest / "2025.6" / "photo.jpg").read_bytes(), original)
 
     def test_interrupted_pair_can_resume_using_its_previous_archive_name(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             source, dest = root / "batch", root / "archive"
             source.mkdir()
-            month = dest / "2025_11"
+            month = dest / "2025.11"
             month.mkdir(parents=True)
             still, movie = source / "x.png", source / "x.mov"
             self.make_image(still, "test")
@@ -116,10 +173,10 @@ class ArchiveTests(unittest.TestCase):
                 return actual(path, target)
 
             with patch("archive.verified_copy", side_effect=interrupted), self.assertRaises(OSError):
-                archive.apply(source, dest, [("2025_11", [still, movie])], [])
+                archive.apply(source, dest, [("2025.11", [still, movie])], [])
             self.assertTrue(still.exists())
             self.assertTrue(movie.exists())
-            archive.apply(source, dest, [("2025_11", [still, movie])], [])
+            archive.apply(source, dest, [("2025.11", [still, movie])], [])
             self.assertEqual((month / "x (1).mov").read_bytes(), b"paired")
             self.assertTrue((month / "x (1).png").is_file())
             self.assertFalse(still.exists())

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from hashlib import sha256
@@ -13,8 +13,9 @@ import os
 import re
 import shutil
 
-from pe_common import ensure_utf8_stdout, is_link, numbered, publish_file, sha256_file
+from pe_common import DEFAULT_PULL_DIR, ensure_utf8_stdout, is_link, numbered, publish_file, sha256_file
 
+DEFAULT_ARCHIVE_DIR = DEFAULT_PULL_DIR.with_name("PhotoArchive")
 IMAGES = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".avif"}
 VIDEOS = {".mov", ".mp4", ".m4v"}
 SIDECARS = {".aae", ".xmp"}
@@ -67,17 +68,20 @@ def image_details(path: Path):
 def month_for(path: Path, capture, source: Path) -> str:
     # iPhone App 暂存区的日期已按原片元数据确定。
     year, day = path.parent.parent.name, path.parent.name
+    date = None
     if path.parent != source and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and day[:4] == year:
-        return datetime.strptime(day, "%Y-%m-%d").strftime("%Y_%m")
-    if capture:
+        date = datetime.strptime(day, "%Y-%m-%d")
+    elif capture:
         try:
-            return datetime.strptime(capture[:10], "%Y:%m:%d").strftime("%Y_%m")
+            date = datetime.strptime(capture[:10], "%Y:%m:%d")
         except (ValueError, TypeError):
             pass
-    return datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y_%m")
+    if date is None:
+        date = datetime.fromtimestamp(path.stat().st_mtime)
+    return f"{date.year}.{date.month}"
 
 
-def plan(source: Path):
+def plan(source: Path, *, progress=False):
     from pillow_heif import register_heif_opener
     register_heif_opener()
 
@@ -93,7 +97,11 @@ def plan(source: Path):
         return month, still, paths, signature
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        inspected = list(pool.map(inspect, source_assets(source)))
+        inspected = []
+        for item in pool.map(inspect, source_assets(source)):
+            inspected.append(item)
+            if progress and len(inspected) % 100 == 0:
+                print(f"已检查 {len(inspected)} 组照片和视频…", flush=True)
 
     # 先处理完整 Live Photo，单独的静态副本才能让位给完整的一套。
     inspected.sort(key=lambda asset: (-len(asset[2]), str(asset[2][0]).casefold()))
@@ -119,29 +127,34 @@ def plan(source: Path):
     return keep, duplicate, incomplete
 
 
-def targets_for(folder: Path, asset: list[Path], filenames):
-    bases = [(path, folder / path.name) for path in asset]
-    occupied_numbers = {0}
-    for _, base in bases:
-        pattern = re.compile(re.escape(base.stem) + r" \(([1-9]\d*)\)" + re.escape(base.suffix), re.IGNORECASE)
-        for filename in filenames.get(base.suffix.casefold(), ()):
-            if match := pattern.fullmatch(filename):
-                occupied_numbers.add(int(match[1]))
-    for number in sorted(occupied_numbers):
-        candidates = [(source, numbered(base, number)) for source, base in bases]
-        occupied = [(source, target) for source, target in candidates if target.exists() or is_link(target)]
-        if occupied and all(not is_link(target) and target.is_file() and target.stat().st_size == source.stat().st_size
-                            and sha256_file(target) == sha256_file(source) for source, target in occupied):
-            return [target for _, target in candidates]
+def targets_for(folder: Path, asset: list[Path], by_stem):
+    # 单独的 MOV 也占用整个主文件名，避免与另一张同名照片拼成假实况。
     number = 0
-    while number in occupied_numbers and any(numbered(base, number).exists() or is_link(numbered(base, number))
-                                             for _, base in bases):
+    while True:
+        targets = [numbered(folder / path.name, number) for path in asset]
+        existing = by_stem.get(targets[0].stem.casefold())
+        if not existing:
+            return targets
+        originals = dict(zip(targets, asset))
+        if all(target in originals and not is_link(target) and target.is_file()
+               and target.stat().st_size == originals[target].stat().st_size
+               and sha256_file(target) == sha256_file(originals[target]) for target in existing):
+            return targets
         number += 1
-    return [numbered(base, number) for _, base in bases]
 
 
 def verified_copy(source: Path, target: Path):
     source_state = source.stat()
+    # 同卷优先让新路径指向同一个文件。整组就绪后移除旧路径，不额外占用一份空间。
+    if not target.exists():
+        try:
+            os.link(source, target)
+        except FileExistsError:
+            raise
+        except OSError:
+            pass  # 跨卷或文件系统不支持硬链接，走校验后移除源文件的流程。
+        else:
+            return source_state.st_size, source_state.st_mtime_ns
     expected = sha256_file(source)
     if not target.exists():
         with NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as temporary:
@@ -184,8 +197,7 @@ def apply(source: Path, destination: Path, keep, duplicate):
         if month not in month_files:
             index = defaultdict(set)
             for path in folder.iterdir():
-                if path.stem.endswith(")"):
-                    index[path.suffix.casefold()].add(path.name)
+                index[path.stem.casefold()].add(path)
             month_files[month] = index
         index = month_files[month]
         targets = targets_for(folder, paths, index)
@@ -198,8 +210,7 @@ def apply(source: Path, destination: Path, keep, duplicate):
         for path, _ in originals:
             path.unlink()
         for target in targets:
-            if target.stem.endswith(")"):
-                index[target.suffix.casefold()].add(target.name)
+            index[target.stem.casefold()].add(target)
     if any(source_assets(source)):
         raise OSError("源目录仍有媒体文件，请检查是否有导出任务正在写入")
 
@@ -212,27 +223,43 @@ def inventory(source: Path):
 def main():
     ensure_utf8_stdout()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", default=r"E:\projects\PhotoExport", type=Path)
-    parser.add_argument("--dest", default=r"F:\Photo", type=Path)
-    parser.add_argument("--apply", action="store_true", help="执行归档；省略时只统计")
+    parser.add_argument("--source", default=DEFAULT_PULL_DIR, type=Path,
+                        help="原片暂存目录（默认：%(default)s）")
+    parser.add_argument("--dest", default=DEFAULT_ARCHIVE_DIR, type=Path,
+                        help="归档目录（默认：%(default)s）")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="直接移动文件，默认只预览")
+    mode.add_argument("--confirm", action="store_true", help="预览后询问是否移动")
     args = parser.parse_args()
     try:
         source, dest = args.source.resolve(strict=True), args.dest.resolve()
         if not source.is_dir() or dest.is_relative_to(source) or source.is_relative_to(dest):
             raise ValueError("源目录与目标目录必须独立")
+        print(f"从 {source} 按年、月移动到 {dest}，正在检查像素和配套文件…", flush=True)
         before = inventory(source)
-        keep, duplicate, incomplete = plan(source)
+        keep, duplicate, incomplete = plan(source, progress=True)
         retained_count = sum(len(paths) for _, paths in keep)
-        print(f"源文件 {retained_count + len(duplicate)} 个，重复 {len(duplicate)} 个，归档 {retained_count} 个")
+        counts = Counter()
+        for month, paths in keep:
+            counts[month] += len(paths)
+        for month in sorted(counts, key=lambda m: datetime.strptime(m, "%Y.%m")):
+            print(f"  {month}  {counts[month]} 个文件")
+        print(f"源文件 {retained_count + len(duplicate)} 个，重复 {len(duplicate)} 个将移入回收站，移动归档 {retained_count} 个")
         if incomplete:
             print(f"另有 {incomplete} 项无法安全做完整像素比较，将保留原件")
-        if args.apply and (keep or duplicate):
+        if args.confirm and (keep or duplicate):
+            if input("移动后暂存目录不保留副本。输入 Y 确认执行，直接回车取消：").strip().lower() != "y":
+                print("已取消，未改动文件。")
+                return 0
+        if (args.apply or args.confirm) and (keep or duplicate):
             if inventory(source) != before:
                 raise RuntimeError("源目录在查重期间发生变化，请等导出结束后重新运行")
             apply(source, dest, keep, duplicate)
             print(f"归档完成：{dest}")
+        elif not args.apply and not args.confirm:
+            print("仅预览，未改动文件。")
         return 0
-    except (OSError, RuntimeError, ValueError, ImportError) as error:
+    except (OSError, RuntimeError, ValueError, ImportError, EOFError) as error:
         print(f"归档失败：{error}")
         return 2
 

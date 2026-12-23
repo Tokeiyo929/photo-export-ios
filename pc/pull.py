@@ -204,7 +204,8 @@ def is_transient_error(error: Exception) -> bool:
 async def amain(args: argparse.Namespace) -> int:
     from pymobiledevice3.services.afc import AfcError, AfcException
     from pymobiledevice3.services.house_arrest import HouseArrestService
-    dest = Path(args.dest).resolve()
+    dest = args.dest.resolve()
+    pe_common.log(f"电脑拉取目录：{dest}")
     bundle = await resolve_bundle(args.udid, args.app)
     pe_common.log(f"读取 iPhone 文件容器：{bundle}")
     pending = list(SOURCES)
@@ -257,10 +258,9 @@ def main() -> int:
     parser.add_argument("--list", action="store_true", help="列出已连接设备")
     parser.add_argument("--udid", help="使用指定设备")
     parser.add_argument("--app", default=DEFAULT_BUNDLE, help="指定重签名后的完整 App ID")
-    parser.add_argument("--dest", help="电脑拉取目录")
+    parser.add_argument("--dest", type=Path, default=pe_common.DEFAULT_PULL_DIR,
+                        help="电脑拉取目录（默认：%(default)s）")
     args = parser.parse_args()
-    if not args.list and not args.dest:
-        parser.error("需要 --dest 或 --list")
     try:
         return asyncio.run(list_devices() if args.list else amain(args))
     except KeyboardInterrupt:

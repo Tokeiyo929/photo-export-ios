@@ -5,32 +5,41 @@
 ## 日常操作
 
 1. iPhone 相册选片 → 分享 → **存储到文件** →「我的 iPhone」→「照片无损导出」→「导入」。保持手机解锁，连接数据线。已打开 App 的话，照片也可能被移入它的内部暂存区，电脑同样能拉取。
-2. 在电脑上双击 **拉取.bat**。默认拉到 E:\projects\PhotoExport。Windows 需要安装「Apple 设备」或 iTunes 的驱动，第一次连接还需在手机上确认信任电脑。
-3. 核对本批源目录的文件数。下列第一条命令预览去重和归档数量，第二条执行。
+2. 在电脑上双击 **拉取.bat**。原片默认保存在仓库根目录下的 `PhotoExport/`，Git 会忽略整个目录。Windows 需要安装「Apple 设备」或 iTunes 的驱动，第一次连接还需在手机上确认信任电脑。
+3. 等拉取结束，双击 **整理.bat**。脚本先检查本批原片的像素，显示重复数量和各月文件数。输入 `Y` 确认移动，直接回车取消。完成后原片位于仓库内的 `PhotoArchive/年.月/`，例如 `2025.6/` 和 `2026.6/`。暂存目录不留副本，Git 也忽略整个归档目录。
+4. 确认归档文件存在且可打开，再在 App 里清空手机暂存区。下次拉取前若手机里仍留有同一批文件，会重新下载。
 
-~~~powershell
-python pc/archive.py
-python pc/archive.py --apply
-~~~
-
-默认归档到 F:\Photo 的同级 YYYY_MM 文件夹。两个路径均可通过 --source 和 --dest 指定。需要先安装对应依赖。
+首次使用前安装依赖。
 
 ~~~powershell
 python -m pip install -r pc/requirements.txt
 python -m pip install -r pc/requirements-archive.txt
 ~~~
 
-归档只查这批源文件内部的原尺寸静态像素。静态像素一致且配套视频或编辑文件也一致时，重复项先移入回收站。带不同配套视频的 Live Photo 会成套保留。写入目标后，校验文件字节再移除源文件。目标同名但内容不同会加序号；此时一套 Live Photo 使用同一个序号。日期优先取 App 暂存目录的拍摄日期，平铺照片优先取 EXIF，其它文件使用保留下来的文件时间。
+## 像素去重与按月移动
 
-拉取、归档完成后，在电脑上确认文件存在且可打开，再在 App 里清空手机暂存区。双击脚本只会拉取，像素去重和移动由归档命令执行。
+- 只在本批 `PhotoExport/` 内查重。按照片方向校正后比较原尺寸像素和色彩配置，无法安全比较的原片保留。重复项移入回收站。
+- 同目录同主文件名的照片、MOV 和编辑文件一起移动。静态画面相同但视频不同的 Live Photo 分别保留。若仅有一张静态副本，优先保留完整实况。文件名冲突时整套使用相同序号。
+- 月份优先取 App 暂存目录中的拍摄日期，其次取照片 EXIF，最后取文件修改时间。配套视频跟随照片月份。
+- 同卷优先使用硬链接，整组就绪后移除源路径。跨卷或不支持硬链接时先复制并校验 SHA-256，再移除源文件。
+
+也可在命令行运行。第一条只预览，第二条预览后确认，第三条直接执行。可用 `--source` 和 `--dest` 指定其他源目录和归档目录。
+
+~~~powershell
+python pc/archive.py
+python pc/archive.py --confirm
+python pc/archive.py --apply
+~~~
 
 ## USB 拉取
 
 ~~~powershell
 python pc/pull.py --list
-python pc/pull.py --dest 'E:\projects\PhotoExport'
-python pc/pull.py --dest 'E:\projects\PhotoExport' --app 完整的重签名AppID
+python pc/pull.py
+python pc/pull.py --app 完整的重签名AppID
 ~~~
+
+命令行和双击脚本使用同一个默认目录。若用 `--dest` 自定义拉取目录，续传时请沿用该目录，归档时用 `--source` 指向它。
 
 | 手机容器目录 | 电脑暂存位置 |
 | --- | --- |
@@ -39,7 +48,7 @@ python pc/pull.py --dest 'E:\projects\PhotoExport' --app 完整的重签名AppID
 | Library/Application Support/PhotoExport/photos | photos/ |
 | 旧容器中的 Documents/photos | photos/ |
 
-USB 直接列出容器目录。每个文件先写到同目录的临时文件，长度核对通过后才使用正式名称。拔线或锁屏后可重跑；同名、同大小且修改时间一致的文件会跳过。USB 文件长度检查用于发现截断，断点跳过依赖设备元数据。归档时的 SHA-256 核对覆盖电脑暂存到归档目录这一段。
+USB 直接列出容器目录。每个文件先写到同目录的临时文件，长度核对通过后才使用正式名称。拔线或锁屏后可重跑。同名、同大小且修改时间一致的文件会跳过。USB 文件长度检查用于发现截断，断点跳过依赖设备元数据。
 
 使用 Sideloadly 重签后，App ID 可能有团队后缀。脚本自动识别唯一的匹配项，可用 --app 处理安装了多个版本的情况。遇到反复在 0% 中断，先解锁手机并保持亮屏。容器访问仍失败时，可以用 iMazing 或爱思助手手动导出。
 

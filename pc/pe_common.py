@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
+DEFAULT_PULL_DIR = Path(__file__).resolve().parents[1] / "PhotoExport"
 MANIFEST_NAME = "manifest.csv"
 INDEX_NAME = "index.txt"
 MANIFEST_HEADER = ["relative_path", "size", "sha256", "date_source", "asset_id",
